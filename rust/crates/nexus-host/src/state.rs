@@ -1,6 +1,5 @@
 //! 宿主共享状态：设置、日志、设备层、服务句柄。
 
-use std::sync::atomic::{AtomicBool, AtomicU64};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -15,31 +14,11 @@ use crate::settings::Settings;
 pub struct AppState {
     pub settings: Arc<Settings>,
     pub logs: Arc<LogStore>,
-    /// 设备文件同步（脚本/视频 → Quest）的运行状态；与 `arb.sync`（动作时间轴）无关
-    pub sync: Arc<crate::sync::SyncService>,
     pub arb: Arc<DeviceArbiter>,
     pub dlna: Arc<DlnaService>,
     pub library: Arc<nexus_library::Library>,
-    pub subtitle: Arc<tokio::sync::Mutex<crate::subtitle_service::SubtitleService>>,
-    pub vision: Arc<nexus_vision::service::VisionService>,
     /// DLNA 日志环（UI 的 DLNA 面板要读 200 条）
     pub dlna_logs: LogStore,
-    /// 字幕状态的短缓存（2s）：/api/state 每秒被轮询，
-    /// 不能每次都去探测端口、更不能排在长操作后面等锁。
-    pub sub_cache: std::sync::Mutex<(Option<std::time::Instant>, serde_json::Value)>,
-    /// 字幕服务是否正在后台启动（防重复拉起；Python `RT.sub_starting` 同款）。
-    pub sub_starting: AtomicBool,
-    /// 启动/停止代数：停止时递增，让在途启动任务完成后自行撤下。
-    pub sub_gen: AtomicU64,
-    /// 最近一次 subtitle_stop 的代数：在途启动作废的兜底 run_stop 只在
-    /// "该 stop 是我之后唯一动作"时执行，防止误杀新启动刚拉起的进程
-    /// （同配置下 start_parts 返回的是同一 backend Arc 实例）。
-    pub sub_last_stop_gen: AtomicU64,
-    /// 最近一次 run_start 的失败原因：字幕状态缓存的 error 字段透出真实原因，
-    /// 固定派生文案（"字幕后端未全部就绪"）只做兜底。
-    pub sub_last_error: std::sync::Mutex<String>,
-    /// AI live 自愈节流：先开 AI 后连设备时，tick 每 5s 探一次并补 live
-    pub live_heal_at: std::sync::Mutex<Instant>,
     pub started: Instant,
     pub version: String,
     pub port: u16,
@@ -61,7 +40,6 @@ impl AppState {
                 settings.set_top_in_memory("launch_on_boot", json!(real));
             }
         }
-        let settings_clone = Arc::clone(&settings);
         let logs = Arc::new(LogStore::new(Some(paths::host_log())));
         // 让没有 AppState 的地方（IPC 桥）也能写进同一份日志
         crate::logging::set_global(Arc::clone(&logs));
@@ -72,44 +50,16 @@ impl AppState {
 
         logs.info(format!("设置文件：{}", paths::settings_file().display()));
         logs.info(format!("预设：{} 个", arb.preset.presets().len()));
-        // ONNX 运行库是视觉的硬依赖：**启动时就写进日志**，出问题时一眼能看出是缺库
-        // 还是模型/推理的问题（build() 内部会把 ORT_DYLIB_PATH 指过去）。
-        match crate::vision_service::resolve_ort_dylib() {
-            Some(p) => logs.info(format!("ONNX 运行库：{}", p.display())),
-            None => logs.warn("找不到 onnxruntime.dll：视觉推理不可用（安装包应带 runtime/ort/）"),
-        }
-
-        // GPU 探测（nvidia-smi / audio.cpp --list-devices）要同步跑子进程，
-        // 启动即后台预热：字幕状态轮询（effective_backend）绝不持锁现算
-        crate::subtitle_service::prewarm_gpu_probes(
-            &paths::app_dir().join("vendor").join("audiocpp").join("vulkan").join("audiocpp_server.exe"),
-        );
-
         Arc::new(Self {
             settings,
             logs,
-            sync: Arc::new(crate::sync::SyncService::new()),
             arb,
             dlna: Arc::new(DlnaService::new()),
             library: Arc::new(nexus_library::Library::new(
                 paths::data_dir().join("library_index.json"),
                 paths::data_dir().join("library_thumbs"),
             )),
-            vision: crate::vision_service::build(&settings_clone),
-            subtitle: Arc::new(tokio::sync::Mutex::new(
-                crate::subtitle_service::SubtitleService::new(
-                    paths::data_dir().join("subtitle_config.json"),
-                    paths::app_dir().join("models"),
-                    paths::run_dir(),
-                ),
-            )),
             dlna_logs: LogStore::new(None),
-            sub_cache: std::sync::Mutex::new((None, serde_json::json!(null))),
-            sub_starting: AtomicBool::new(false),
-            sub_gen: AtomicU64::new(0),
-            sub_last_stop_gen: AtomicU64::new(0),
-            sub_last_error: std::sync::Mutex::new(String::new()),
-            live_heal_at: std::sync::Mutex::new(Instant::now()),
             started: Instant::now(),
             version: version.into(),
             port,

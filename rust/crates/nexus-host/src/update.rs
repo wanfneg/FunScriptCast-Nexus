@@ -16,6 +16,19 @@ use serde_json::{json, Value};
 
 use crate::paths;
 
+/// 把错误的 source 链拼出来：reqwest 只显示外层 "error sending request for url (...)"，
+/// 真正的 connection refused / dns / tls 藏在 source 里。不带链，排障只能靠猜。
+fn err_chain(e: &dyn std::error::Error) -> String {
+    let mut s = e.to_string();
+    let mut cur = e.source();
+    while let Some(inner) = cur {
+        s.push_str(" ← ");
+        s.push_str(&inner.to_string());
+        cur = inner.source();
+    }
+    s
+}
+
 #[derive(Debug, Clone, Default)]
 struct UpdState {
     state: String,
@@ -269,7 +282,7 @@ fn download(url: &str, dest: &std::path::Path, want: u64) -> Result<(), String> 
     let mut resp = client
         .get(url)
         .send()
-        .map_err(|e| format!("下载失败：{}", crate::models::err_chain(&e)))?;
+        .map_err(|e| format!("下载失败：{}", err_chain(&e)))?;
     if !resp.status().is_success() {
         return Err(format!("下载失败：HTTP {}", resp.status()));
     }
@@ -359,8 +372,8 @@ pub async fn install() -> Response {
             tracing::info!("更新交接已启动，准备退出");
             tokio::spawn(async {
                 tokio::time::sleep(std::time::Duration::from_millis(800)).await;
-                // 必须先做子进程清理再退出：裸 exit(0) 不走 Drop，llama/audiocpp
-                // 会变成孤儿占着 GB 级显存与端口（Python request_quit 同款职责）
+                // 必须先做设备与 DLNA 清理再退出：裸 exit(0) 不走 Drop
+                // （Python request_quit 同款职责）
                 if let Some(st) = crate::app_state() {
                     crate::shutdown_services_async(&st).await;
                 }

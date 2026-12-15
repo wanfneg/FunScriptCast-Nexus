@@ -63,7 +63,7 @@ export default function Dashboard() {
         <Card label="版本" value={state?.version || sys?.version || "—"}
               hint={`Python ${sys?.python ?? "—"} · ${sys?.channel ?? ""}`} />
         <Card label="运行时长" value={state ? fmtUptime(state.uptime) : "—"}
-              hint={state ? `端口 ${state.host.port} · 头显 ${state.host.lan_api_port}` : ""} />
+              hint={state ? `端口 ${state.host.port}` : ""} />
         <Card label="DLNA" value={dlna ? (dlna.running ? "运行中" : "未启动") : "—"}
               hint={dlna?.url ?? dlna?.error ?? ""} />
         <Card label="前端构建" value={sys?.web_dist.built ? "已构建" : "未构建"}

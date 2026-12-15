@@ -2,7 +2,7 @@
 //!
 //! 与 Python 版的差别：**时长/缩略图探测改用 ffprobe/ffmpeg，不再依赖 libmpv**。
 //! 理由：宿主里的外挂 mpv 播放器整块已删除（播放走内置 WebView 的 video 标签），
-//! libmpv 只剩探时长/抽帧在用；而 ffmpeg 本来就是视觉链路的硬依赖，少一个 DLL。
+//! 探时长/抽帧改由媒体库自己的 ffprobe/ffmpeg 调用承担，少一个原生 DLL。
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};

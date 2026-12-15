@@ -90,7 +90,7 @@ class TestPresetSegments(Base):
         self.assertEqual(to_segments([[0, 100], [100, 100]])[0][2], 1)
 
     def test_all_24_real_presets_have_play_segments(self):
-        prs = load_presets(APP_DIR / "ui" / "presets.json")
+        prs = load_presets(APP_DIR / "ui-legacy" / "presets.json")
         self.assertEqual(len(prs), 24)
         wave = 0
         for pr in prs:

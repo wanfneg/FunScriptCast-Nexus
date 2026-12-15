@@ -1,4 +1,4 @@
-// 界面视觉回归：无头 Chrome 打开真实宿主页面，六个页面 × 明暗两套主题逐一截图。
+// 界面视觉回归：无头 Chrome 打开真实宿主页面，四个页面 × 明暗两套主题逐一截图。
 //
 // 为什么必须截图：这是设计任务，断言只能证明"没报错"，证明不了"好看"。
 // 排版、间距、对比度、动效收尾状态都得靠眼睛看。
@@ -16,7 +16,7 @@ const CHROME = 'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe';
 const URL = 'http://127.0.0.1:8790/';
 const PORT = 9335;
 const OUT = path.join(__dirname, '_shots');
-const PAGES = ['dashboard', 'dlna', 'subtitle', 'sync', 'settings'];
+const PAGES = ['dashboard', 'library', 'dlna', 'settings'];
 
 function get(p) {
   return new Promise((resolve, reject) => {
@@ -144,11 +144,11 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
   const state = await evalJs(`(() => {
     const t = s => (document.querySelector(s) || {}).textContent || null;
     return {
-      pills: [t('#pillDlna'), t('#pillSub'), t('#pillGpu')],
+      pills: [t('#pillDlna'), t('#pillGpu')],
       pulse: t('#pulseState'),
       metrics: [t('#mRoots'), t('#mUptime'), t('#mTerms'), t('#gpuText')],
       ring: t('#gpuRing .pct'),
-      rail: [t('#railDlnaD'), t('#railSubD'), t('#railGpuD')],
+      rail: [t('#railDlnaD'), t('#railGpuD')],
       issues: []
     };
   })()`);

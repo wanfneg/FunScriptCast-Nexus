@@ -95,35 +95,6 @@ TRANSIENT_WINERRORS = {1005, 1006, 64, 55, 121, 232, 59, 33, 87}
 log = logging.getLogger("vr-dlna")
 _log_lock = threading.Lock()  # 保护 ACCESS_LOG 写入
 
-# ---- R63.3 选项③：拉流预启动字幕服务 ----
-# 头显开始拉流 = 观影意图的最强信号。此时预启动字幕服务，把识别/翻译模型的
-# 加载藏进「拉流 → 点播放」的间隙（用户实测：点播放才开始加载，首句字幕被
-# 冷启动拖慢）。经宿主 :8790 的幂等接口触发（已在跑/在启动都直接返回，不重复
-# 拉起）；每个 media key 10 分钟最多触发一次——Range 续传的反复 GET 不会刷屏。
-# 宿主不在（standalone 跑 DLNA 调试）时静默跳过。
-_sub_prewarm_ts: dict = {}
-_SUB_PREWARM_INTERVAL = 600.0
-
-
-def _prewarm_subtitle(key: str) -> None:
-    now = time.monotonic()
-    if now - _sub_prewarm_ts.get(key, 0.0) < _SUB_PREWARM_INTERVAL:
-        return
-    _sub_prewarm_ts[key] = now
-    try:
-        # 宿主端口随 FS_HOST_PORT 环境变量（host_server.py 同一约定），不能写死
-        # 8790——用户改端口后预热会静默失败，首句字幕退回冷启动（F13）。
-        host_port = int(os.environ.get("FS_HOST_PORT") or 8790)
-        conn = http.client.HTTPConnection("127.0.0.1", host_port, timeout=3)
-        conn.request("POST", "/api/subtitle/start", body=b"",
-                     headers={"Origin": f"http://127.0.0.1:{host_port}"})
-        resp = conn.getresponse()
-        resp.read()
-        conn.close()
-        log.info("media 拉流 → 已触发字幕服务预启动（key=%s）", key[:60])
-    except Exception as e:
-        log.info("media 拉流 → 字幕服务预启动未触发（宿主不在？）：%s", e)
-
 
 # ---- 应用设置（开机自启 / 启动最小化 / 关闭到托盘） ----
 APP_SETTINGS_FILE = _app_data_dir() / "vr_dlna_settings.json"
@@ -1139,7 +1110,6 @@ class DlnaHandler(BaseHTTPRequestHandler):
         if not is_file:
             self._send_error_text(404, "not found")
             return
-        _prewarm_subtitle(key)
         if is_strm(file_path.name):
             self._proxy_strm(file_path, self.headers.get("Range"), want_body)
             return
@@ -1898,15 +1868,11 @@ def run_gui() -> None:
     state = {"roots": [], "server": None, "ssdp": None, "port": 1919, "starting": False}
     server_events: queue.Queue = queue.Queue()
 
-    # ---- 切换页面：DLNA 部署 / Funscript 同步 ----
+    # ---- 切换页面：DLNA 部署 / 设置 ----
     nb = ttk.Notebook(root)
     nb.pack(fill="both", expand=True, padx=4, pady=4)
     tab_dlna = ttk.Frame(nb, padding=4)
-    tab_sync = ttk.Frame(nb, padding=4)
     nb.add(tab_dlna, text="DLNA服务器部署")
-    nb.add(tab_sync, text="脚本文件夹同步")
-    tab_video = ttk.Frame(nb, padding=4)
-    nb.add(tab_video, text="视频文件夹同步")
     tab_settings = ttk.Frame(nb, padding=4)
     nb.add(tab_settings, text="设置")
 
@@ -2176,7 +2142,7 @@ def run_gui() -> None:
     # ---- 窗口大小跟随日志显隐（相当于把日志窗口切掉） ----
     def get_notebook_chrome() -> int:
         try:
-            max_req = max(tab_dlna.winfo_reqheight(), tab_sync.winfo_reqheight(), tab_video.winfo_reqheight(), tab_settings.winfo_reqheight())
+            max_req = max(tab_dlna.winfo_reqheight(), tab_settings.winfo_reqheight())
             return max(0, nb.winfo_reqheight() - max_req)
         except Exception:
             return 28
@@ -2194,21 +2160,6 @@ def run_gui() -> None:
             root.geometry(f"{w}x{h}")
         except Exception:
             pass
-
-    def on_sync_log_resize(visible: bool) -> None:
-        adjust_window_size()
-
-    # ---- Funscript 脚本同步页 ----
-    from funscript_sync_ui import create_sync_page, save_all_configs as _save_funscript_configs
-    create_sync_page(tab_sync, root, on_resize=on_sync_log_resize)
-
-    # ---- 视频文件夹同步页（逻辑与 Funscript 脚本同步一致） ----
-    from video_sync_ui import create_video_sync_page, save_all_video_configs as _save_video_configs
-
-    def on_video_log_resize(visible: bool) -> None:
-        adjust_window_size()
-
-    create_video_sync_page(tab_video, root, on_resize=on_video_log_resize)
 
 
 
@@ -2315,8 +2266,6 @@ def run_gui() -> None:
             os.replace(tmp, cfg_path)
         except OSError as e:
             log.error("配置保存失败: %s", e)
-        _save_funscript_configs()
-        _save_video_configs()
 
     def real_exit() -> None:
         try:

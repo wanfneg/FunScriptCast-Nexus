@@ -1,14 +1,12 @@
 # -*- coding: utf-8 -*-
 """DLNA 运行数据目录：**安装目录下的 `data\\`**，不写 C 盘。
 
-与 Nexus 其余数据同源（`vendor\\subtitle\\user_paths.py`）：同一个安装目录、同一个
-`data\\` 子目录 —— 用户装到 D 盘就全在 D 盘，删掉安装目录就一起走，不留"程序没了、
+DLNA 的配置与运行数据落 `<安装目录>\\data\\`，日志落 `<安装目录>\\logs\\`，临时文件落
+`<安装目录>\\run\\` —— 用户装到 D 盘就全在 D 盘，删掉安装目录就一起走，不留"程序没了、
 设置还在"的错觉。
 
-为什么单独成一个模块而不是 import `user_paths`：VR-DLNA 本来就能独立运行（自带托盘、
-自己的 README），不该依赖同级的另一个 vendor 包；而写在 `vr_dlna.py` 里再由两个 sync
-模块 import 会绕进循环（`vr_dlna` → `funscript_sync_ui` → `funscript_sync`）。
-本模块**不 import 同目录任何模块**，谁都安全地用它。
+为什么单独成一个模块：VR-DLNA 本来就能独立运行（自带托盘、自己的 README），不该依赖
+宿主的 Python 包；本模块**不 import 同目录任何模块**，谁都安全地用它。
 
 历史：exe 模式曾写 `%APPDATA%\\VR-DLNA\\`（源码模式写脚本目录，是两套行为）。
 首次运行会把旧位置那几份 JSON 迁过来；日志（`*.log`）不迁 —— 那是运行产物。
@@ -46,7 +44,7 @@ def data_dir() -> Path:
 
 
 def logs_dir() -> Path:
-    """日志目录 `<安装目录>\\logs`（与 Nexus 其余日志同处，规则同 user_paths.py）。"""
+    """日志目录 `<安装目录>\\logs`（DLNA 独立日志，与宿主 var\\logs 分开）。"""
     d = app_root() / "logs"
     try:
         d.mkdir(parents=True, exist_ok=True)
@@ -56,9 +54,9 @@ def logs_dir() -> Path:
 
 
 def run_dir() -> Path:
-    """运行时临时目录 `<安装目录>\\run`（设备同步用的临时 zip 等，随时可删）。
+    """运行时临时目录 `<安装目录>\\run`（DLNA 运行时临时文件等，随时可删）。
 
-    不放 `%TEMP%`：那在系统盘上，而同步包可能几十 MB；装到 D 盘的用户往往正是 C 盘紧张。
+    不放 `%TEMP%`：那在系统盘上；装到 D 盘的用户往往正是 C 盘紧张。
     """
     d = app_root() / "run"
     try:
@@ -69,7 +67,7 @@ def run_dir() -> Path:
 
 
 def _migrate_legacy(dst_dir: Path) -> None:
-    """旧位置 → `data\\`：只搬 `*.json`（设置与两个 sync 的配置），日志留在原地。
+    """旧位置 → `data\\`：只搬 `*.json`（DLNA 设置等），日志留在原地。
 
     逐个文件判断"目标不存在才搬"——用户可能已经在新位置改过设置，不能被旧文件盖回去。
     """

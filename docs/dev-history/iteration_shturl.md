@@ -1,5 +1,7 @@
 # AI 字幕迭代日志（iteration_shturl）
 
+> **历史存档（2026-12-15 标注）｜AI 字幕迭代日志，仅作历史留档。** 本文记录 2026-09-16 至 2026-10-03 的 Python 期迭代（R1–R129）；AI 字幕、视觉识别、adb 设备文件同步已于 2026-12-15 整体剥离，对应代码、模型与多数专题文档已删除，文中路径、数字与结论不再代表当前产品。当前说明见 [README](../../README.md) 与 [RUST-REWRITE-STATUS.md](../RUST-REWRITE-STATUS.md)。
+
 > 开始：2026-09-16 04:45 ｜ 上限 3.5 小时（至 ~08:15）
 > 规则：每轮增量小改进（1~2 个问题）、改动前 git 快照、改完跑脚本测试、
 > 每轮最多联网搜索 3 次、只借鉴思路不复制代码。
@@ -14,8 +16,8 @@
 | 审查报告与修复清单 | `docs/review/` | R01-R14 分册、全面审查报告、设备写入所有权设计、一致性核对清单、里程碑后续项、探针 |
 | **开发文档归档** | `docs/dev-archive/` | 2026-10-02 从 ZCode 会话产物归集的历史开发文档：**四大功能规划报告（讨论稿 v1，含 19 条挑刺）**、Central 开发方案/调研报告、仓库卫生审计、AI 字幕模型评测、全项目安全版审查 |
 | 设计规格 | `docs/design/` | DESIGN_SPEC、视频联动草图规格 |
-| 状态与合规 | `docs/` | AI-SUBTITLE-STATUS、THIRD-PARTY-NOTICES（许可台账） |
-| 发布说明 | `tools/release_notes.md` | 面向用户的版本说明（**停在 1.0.42，发版时需补齐**） |
+| 状态与合规 | `docs/` | THIRD-PARTY-NOTICES（许可台账）、RUST-REWRITE-STATUS（Rust 现状） |
+| 发布说明 | `tools/release_notes.md` | Python 期 1.0.x 版本说明（**历史存档**） |
 
 ## 📑 总目录（127+ 轮）
 

@@ -11,6 +11,8 @@ import tempfile
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+# vr_dlna 会 `import app_paths`（同目录）；宿主启动时也会把 vendor/dlna 加进 sys.path（host_server.py）。
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "vendor" / "dlna"))
 from vendor.dlna.vr_dlna import DlnaApp, MediaRoot  # noqa: E402
 
 # 临时目录必须清理：mkdtemp 建的目录不会被自动回收，本脚本每次运行都会在
@@ -86,4 +88,3 @@ try:
 finally:
     # ignore_errors：清理失败不该掩盖真正的测试结论
     shutil.rmtree(tmp, ignore_errors=True)
-

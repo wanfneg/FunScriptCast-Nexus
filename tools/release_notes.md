@@ -1,5 +1,7 @@
 # FunScriptCast-Nexus 发布说明
 
+> **历史存档（2026-12-15 标注）**：以下 1.0.x 条目是 Python 期的历史发布记录。AI 字幕、视觉识别、adb 设备文件同步已于 2026-12-15 整体剥离；提及这些功能的条目（模型下载、字幕服务、识别/翻译运行时等）不再适用，文中的目录与脚本也可能已删除。当前版本与功能见仓库 [README](../README.md) 与 [Releases](https://github.com/wanfneg/FunScriptCast-Nexus/releases/latest)。
+
 > **说明（R119 / 2026-10-02）**：1.0.43–1.0.83 的用户可感知变化未逐版本回填（素材见
 > `docs/dev-history/iteration_shturl.md` 各轮归档）。**1.0.84 / 1.0.85 条目已按"只列新功能"精简**；
 > 以下历史条目为原样保留。

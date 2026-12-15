@@ -1,8 +1,10 @@
 # FunScriptCast Central 调研报告
 
+> **历史存档（2026-12-15 标注）｜只读史料，勿按本文操作。** 本文写于 2026-09/10（Python 期）；AI 字幕、视觉识别、adb 设备文件同步已于 2026-12-15 整体剥离，文中涉及的代码、模型、命令、数字与结论仅反映当时情况，不代表当前产品。
+
 - 日期：2026-09-29
 - 范围：原桌面端 ServeU Central（`D:\ServeU Central`）、手机端 FunScriptCast（`E:\Development\FunScriptCast`）、Nexus 与 VR 端（`E:\Development\FunScriptCast-Nexus`、`E:\Development\VRFunScriptCast`）、网页端（https://serveu.fun/player/#/media）
-- 用途：为《[开发方案](开发方案.md)》提供证据基础。所有结论标注来源路径；取证失败的项明确标注"未取证"，不做推测。
+- 用途：为《[开发方案](2026-09-29-FunScriptCast-Central-开发方案.md)》提供证据基础。所有结论标注来源路径；取证失败的项明确标注"未取证"，不做推测。
 - 本报告中的相对路径以各自工程根为基准；四端目录均已在 2026-09-29 实机确认存在（`E:/Development`、`D:/ServeU Central`、`%APPDATA%/ServeUCentral` 目录列表核对）。
 
 ---

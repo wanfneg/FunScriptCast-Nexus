@@ -39,7 +39,7 @@ pub async fn system(State(st): St) -> Response {
             "built": web.join("index.html").is_file(),
         },
         "legacy_ui": paths::ui_dir().join("index.html").is_file(),
-        "runtime": {"port": st.port, "lan_api_port": crate::lan::lan_port()},
+        "runtime": {"port": st.port},
     }))
 }
 

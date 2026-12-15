@@ -121,7 +121,7 @@ vendor/device/
 > `ui/app.js:2326-2327` 仍在读 `#setSlowSpeed` / `#setOrgasmSpeed` 并赋给 `.value`，但这两个 id 在 `index.html` 里**0 命中**
 > ⇒ 有 `if` 护栏所以不报错，只是**静默不做任何事**（`#setSlowIdle` 是同一批代码里的第三个，它存在，所以能生效 —— 看得出这两行是被删掉的控件留下的残骸）。
 > 因此真实的冲突不是"设置页 vs 联动页"两个控件打架，而是：磁盘上 `device.slow.max_speed` / `device.orgasm.max_speed`
-> **没有任何界面能改、也没有任何代码以它为准**，却被 [host_server.py:3844-3852](host_server.py#L3844-L3852) 的联动卡值静默覆盖。
+> **没有任何界面能改、也没有任何代码以它为准**，却被 [host_server.py:3844-3852](../../host_server.py)（行号为 2026-10 当时版本，下同） 的联动卡值静默覆盖。
 
 ### 4.1【已撤回·见第 2 轮更正】「反转方向」开关无效的说法不成立
 
@@ -156,7 +156,7 @@ d["quick"].apply({k: v for k, v in vl_cards["orgasm"].items() if v is not None},
 
 **结果**：`data/integrated_settings.json` 里 `device.slow.max_speed: 100`、`device.orgasm.max_speed: 500` 是
 **孤儿/误导性残留**（写进去了、界面上看不到、设备层也不认），而 `device.preset_speed: 180` 更进一步——
-它会被 [host_server.py:3869-3870](host_server.py#L3869-L3870) 用来**反向回灌**覆盖预设速度滑轨的内存值。
+它会被 [host_server.py:3869-3870](../../host_server.py) 用来**反向回灌**覆盖预设速度滑轨的内存值。
 
 **最小修复（二选一）**：
 1. 删掉 `settings.device.{orgasm,slow}` 的 min/max/max_speed/link_* 键，只保留 `idle_detect_seconds`，并把「谁是真源」写进注释；

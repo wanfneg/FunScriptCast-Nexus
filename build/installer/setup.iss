@@ -8,16 +8,17 @@
 ;   · 附加任务：桌面快捷方式（默认不勾）、开机自启动（默认不勾）
 ;   · 按用户安装（不需要管理员），自带卸载器
 ;
-; ⚠️ **数据都在安装目录里**（用户自己选的那个文件夹）：`var\data\`（配置/设置/DLNA）、
-;    `models\`（模型 + HF 缓存）、`var\logs\`。装到 D 盘就全在 D 盘，C 盘一个字节不落。
-;    规则只写一份：`vendor\subtitle\user_paths.py`。因此：
-;      · `var\data\` 是运行期产物 —— 本脚本**不安装它、也不删它**（只在新装时铺一份出厂种子），
-;        升级安装自然保留用户的 key / 共享目录设置；
-;      · 卸载时它同样保留（Inno 只删自己装过的东西），用户想彻底清就删整个安装目录。
-;    ← 因为模型可能有 20GB+，**安装目录建议选在空间充足的盘上**（别用系统盘）。
+; 产品已剥离 AI 字幕、视频 AI 识别与 adb 设备文件同步（旧 Python 版只保留宿主、
+; DLNA、BLE 设备协议与媒体库探测）。本安装包只分发程序文件，不含模型、运行时
+; 或字幕服务依赖（宿主是 PyInstaller 单文件 EXE）。
 ;
-; 自包含：runtime\ 内嵌官方 embeddable Python + 字幕服务依赖（见 build\make_runtime.ps1），
-; 安装后不借用任何外部 .venv。模型文件（大体积数据）不进安装包，由界面一键下载。
+; ⚠️ **数据都在安装目录里**（用户自己选的那个文件夹）：`var\data\`（设置/DLNA）、
+;    `var\logs\`。装到 D 盘就全在 D 盘，C 盘一个字节不落。
+;    规则只写一份：`app\user_paths.py`。因此：
+;      · `var\data\` 是运行期产物 —— 本脚本**不安装它、也不删它**，升级安装自然保留；
+;      · 卸载时它同样保留（Inno 只删自己装过的东西），用户想彻底清就删整个安装目录；
+;      · 旧版留下的 AI 模块目录（vendor\subtitle/vision/audiocpp/llama*、models\ 等）
+;        与其中的旧字幕配置/术语表在升级时清理 —— 模块已移除，这些数据不再有用。
 
 #define MyAppName "FunScriptCast-Nexus"
 #define MyAppPublisher "FunScriptCast"
@@ -63,7 +64,7 @@ Name: "chinesesimplified"; MessagesFile: "compiler:Languages\ChineseSimplified.i
 
 [Messages]
 ; 首页就把"升级会不会动我的数据"说清楚——这是用户最担心的点，也是本安装包最该讲清的规则。
-WelcomeLabel2=即将安装 [name/ver] 到你的电脑。%n%n· 升级安装：只覆盖程序文件，你的数据（var\data\ 目录：云端 Key、DLNA 共享目录）与已下载的模型都会保留，不会重新下载。%n· 全新安装：请选一个空间充足的目录 —— 模型可能占用 20GB 以上，建议不要装在系统盘。%n%n继续前请先关闭正在运行的程序。
+WelcomeLabel2=即将安装 [name/ver] 到你的电脑。%n%n· 升级安装：只覆盖程序文件，你的数据（var\data\ 目录：设置、DLNA 共享目录等）会保留；已移除的 AI 字幕 / 视频识别 / 设备同步旧文件会被清理。%n%n继续前请先关闭正在运行的程序。
 
 [Tasks]
 Name: "desktopicon"; Description: "创建桌面快捷方式"; \
@@ -73,36 +74,34 @@ Name: "autostart"; Description: "开机自动启动 FunScriptCast-Nexus（当前
 
 [InstallDelete]
 ; 升级安装必须清掉"上一版有、这一版不再分发"的旧文件（坑 #20 同族：Inno 只覆盖同名文件，
-; 从不删多余文件，于是升级完行为还是旧的）。**只删代码**：
-;   · `{app}\var\data`、`{app}\var\logs`、`{app}\models`、`{app}\cache`、`{app}\var\run` **一个字都不碰**
-;     —— 那是运行数据、模型与运行时临时文件，删了就是把用户的 key / 共享目录 /
-;     下好的模型清空。（所以这一节里永远不出现 var\data\、var\logs\、models\、cache\、var\run\。）
-;   · `vendor\subtitle` 里只逐项删**代码**（*.py/*.pyc/*.md/*.txt/*.bat 与 docs/tools/
-;     __pycache__ 目录）：历史上配置就跟 .py 混在这个目录里，整目录删除曾等于把
-;     key 一起清空（P0-2 事故的安装包版本）。R49 起数据已搬进 `var\data\`，这里更安全。
-;   · `vendor\llama` 是 fetch_llama 下载的运行时二进制（约 1.1 GB），不在删除范围——
-;     宁可留下旧 dll，也不删用户手里的运行时。
+; 从不删多余文件，于是升级完行为还是旧的）。本版剥离了 AI 字幕、视频 AI 识别和 adb
+; 设备文件同步，旧版三个模块的代码、运行时与模型都不再需要：
+;   · 整目录清掉 runtime、ui、tools、vendor\dlna（仍保留，整目录替换）、vendor\subtitle、
+;     vendor\vision、vendor\audiocpp、vendor\llama、vendor\llama-vulkan、models、
+;     cache —— 这些全是模块代码/模型缓存，不是用户设置；
+;   · `{app}\var\data`、`{app}\var\logs`、`{app}\var\run` **不整目录删**（只额外删字幕模块
+;     私有配置 subtitle_config.json 与两份术语表，见下）—— 设置、DLNA 共享目录、
+;     缩略图缓存全在 var\ 里，删了就是丢用户数据；
+;   · 旧外挂 mpv 播放器遗留（1.0.79 起已停用，兼容历史版本升级）照旧清理。
 Type: filesandordirs; Name: "{app}\runtime"
 Type: filesandordirs; Name: "{app}\ui"
 Type: filesandordirs; Name: "{app}\ui-legacy"
 Type: filesandordirs; Name: "{app}\tools"
 Type: filesandordirs; Name: "{app}\vendor\dlna"
-Type: filesandordirs; Name: "{app}\vendor\subtitle\docs"
-Type: filesandordirs; Name: "{app}\vendor\subtitle\tools"
-Type: filesandordirs; Name: "{app}\vendor\subtitle\__pycache__"
-Type: files; Name: "{app}\vendor\subtitle\*.py"
-Type: files; Name: "{app}\vendor\subtitle\*.pyc"
-Type: files; Name: "{app}\vendor\subtitle\*.md"
-Type: files; Name: "{app}\vendor\subtitle\*.txt"
-Type: files; Name: "{app}\vendor\subtitle\*.bat"
-; AI 识别模块：升级时逐项删代码（cache 与 weights 不动——缓存会重建、权重是模型本体）
-Type: filesandordirs; Name: "{app}\vendor\vision\goblintrain"
-Type: filesandordirs; Name: "{app}\vendor\vision\__pycache__"
-Type: files; Name: "{app}\vendor\vision\*.py"
-Type: files; Name: "{app}\vendor\vision\*.md"
-Type: files; Name: "{app}\vendor\vision\*.txt"
-; 开发机留下的历史备份（含开发机路径），早期版本曾随包发出，升级时顺手清掉
-Type: files; Name: "{app}\vendor\subtitle\config.json.bak-prompt"
+Type: filesandordirs; Name: "{app}\vendor\subtitle"
+Type: filesandordirs; Name: "{app}\vendor\vision"
+Type: filesandordirs; Name: "{app}\vendor\audiocpp"
+Type: filesandordirs; Name: "{app}\vendor\llama"
+Type: filesandordirs; Name: "{app}\vendor\llama-vulkan"
+Type: filesandordirs; Name: "{app}\models"
+Type: filesandordirs; Name: "{app}\cache"
+; 旧字幕模块私有数据：配置里可能有云端 API Key，术语表也只服务于字幕翻译。
+; 不要动 integrated_settings.json / vr_dlna_*.json / library_*（那些是现产品用户数据）。
+Type: files; Name: "{app}\var\data\subtitle_config.json"
+Type: files; Name: "{app}\var\data\glossary_en_zh.json"
+Type: files; Name: "{app}\var\data\glossary_ja_zh.json"
+; PC 直听实时字幕（lc = live caption），属已剥离的 AI 字幕功能
+Type: files; Name: "{app}\vendor\player\lc_capture.py"
 ; 外挂 mpv 播放器已整套删除（1.0.79）：升级时清掉旧版装的残留（player 目录里的
 ; dll 副本 121MB + 封装模块）。vendor\mpv\libmpv-2.dll 保留——缩略图探测仍用。
 Type: files; Name: "{app}\vendor\player\mpv_player.py"
@@ -110,27 +109,15 @@ Type: files; Name: "{app}\vendor\player\libmpv-2.dll"
 
 [Files]
 Source: "..\..\artifacts\app\{#MyAppExeName}"; DestDir: "{app}"; Flags: ignoreversion
-Source: "..\..\artifacts\app\runtime\*"; DestDir: "{app}\runtime"; \
-    Flags: ignoreversion recursesubdirs createallsubdirs
 Source: "..\..\artifacts\app\ui-legacy\*"; DestDir: "{app}\ui-legacy"; \
     Flags: ignoreversion recursesubdirs createallsubdirs
-; ⚠ Excludes 里的 config.json 是**老用户的迁移源**（R49 之前它就住在这个目录里）：
-;   升级那一刻，用户的云端 key 还在这份文件里，[Files] 整树覆盖会把它换成打包机
-;   副本（key 为空）⇒ 首次迁移读到的就是空 key。所以这里排除掉，改由 var\data\ 那份种子负责。
-;   开发者垃圾（__pycache__ / *.pyc / *.log / *.json.bak* / *.json.tmp）也一并排除：
-;   "用户装到的是干净的"——包里不该有打包机的缓存、日志和历史备份。
-;   llama\* 排除（R69）：本地翻译运行时（约 1.1GB）走界面下载条目，不进安装包——
-;   构建机会把 vendor\llama 留在 artifacts\app 供日常调试，打包时必须显式排除。
-;   audiocpp（ASR CPU 运行时，~27MB）相反**必须打进包**：全新安装的识别零下载依赖。
-;   audiocpp\gpu 排除（R101）：GPU 运行时 2.2GB 走界面下载条目（audiocpp-cuda），
-;   开发机 vendor 里的 gpu\ 调试副本绝不能被卷进安装包（1.0.44 首编曾膨胀到 666MB）。
+; 外置的 vendor\ 与 tools\ 原样分发。开发者垃圾（*.pyc / *.log / *.json.bak* /
+; *.json.tmp / __pycache__）一并排除：用户装到的是干净的，不该有打包机的缓存与日志。
+; 注：旧版这里还排除 subtitle\config.json、llama\*、audiocpp\gpu\* 等——那些目录已随
+; 模块剥离，产物中不再存在。vendor\mpv\libmpv-2.dll 保留（媒体库缩略图探测依赖）。
 Source: "..\..\artifacts\app\vendor\*"; DestDir: "{app}\vendor"; \
-    Excludes: "subtitle\config.json,subtitle\config.json.bak-prompt,subtitle\__pycache__\*,subtitle\logs\*,*.pyc,*.log,*.json.bak*,*.json.tmp,llama\*,audiocpp\gpu\*,vision\cache\*,vision\__pycache__\*"; \
+    Excludes: "*.pyc,*.log,*.json.bak*,*.json.tmp,__pycache__,__pycache__\*"; \
     Flags: ignoreversion recursesubdirs createallsubdirs
-; 出厂种子：**只在新装时铺**（onlyifdoesntexist）。装了就不再动它——用户的 key、
-; 以及界面上调过的参数都在这份文件里。配置在 var\data\ 里叫 subtitle_config.json。
-Source: "..\..\artifacts\app\vendor\subtitle\config.json"; DestDir: "{app}\var\data"; \
-    DestName: "subtitle_config.json"; Flags: onlyifdoesntexist
 Source: "..\..\artifacts\app\tools\*"; DestDir: "{app}\tools"; \
     Flags: ignoreversion recursesubdirs createallsubdirs
 Source: "..\..\artifacts\app\version.json"; DestDir: "{app}"; Flags: ignoreversion
@@ -249,7 +236,7 @@ begin
       Result := False
     else if MsgBox('检测到已安装【更新】的版本：' + PrevVersion + NL +
               '本安装包是较旧的 {#MyAppVersion}。' + NL + NL +
-              '继续会用旧版程序文件覆盖当前安装（你的数据与已下载的模型不受影响），' +
+              '继续会用旧版程序文件覆盖当前安装（你的数据仍保留在 var\data\），' +
               '通常不是你想要的。' + NL + NL + msg + '仍要降级安装吗？',
               mbConfirmation, MB_YESNO or MB_DEFBUTTON2) <> IDYES then
       Result := False;
@@ -260,7 +247,7 @@ begin
     if (not WizardSilent) and
        (MsgBox('检测到已安装同版本（' + PrevVersion + '）。' + NL + NL +
               '继续将重新覆盖程序文件（可用于修复损坏的安装）；' +
-              '你的数据（var\data\）与已下载的模型会保留。' + NL + NL + msg +
+               '你的数据（var\data\）会保留。' + NL + NL + msg +
               '要重新安装吗？', mbConfirmation, MB_YESNO) <> IDYES) then
       Result := False;
   end
@@ -270,9 +257,8 @@ begin
     if not WizardSilent then
       MsgBox('检测到已安装 {#MyAppVersion} 之前的版本：' + PrevVersion + NL +
            '将升级到 {#MyAppVersion}。' + NL + NL +
-           '· 只覆盖程序文件，不会重新下载模型' + NL +
-           '· 你的数据保留：var\data\（云端 Key / DLNA 共享目录）' + NL +
-           '· 老版本放在 vendor\subtitle\ 或 %APPDATA% 的数据，首次运行会自动迁移过来' +
+           '· 只覆盖程序文件；已移除的 AI 字幕 / 视频识别 / 设备同步旧文件会被清理' + NL +
+           '· 你的数据保留：var\data\（设置 / DLNA 共享目录等）' + NL +
            NL + NL + msg, mbInformation, MB_OK);
   end;
 end;
@@ -376,6 +362,6 @@ begin
   Sleep(600);
 end;
 
-{ 用户数据（var\data\、cache\、var\logs\、models\）卸载时有意保留：Inno 默认只删除它安装过的文件。
-  ⚠ 这一行必须是 Pascal 注释（花括号），不能写 `;` —— [Code] 段之后 `;` 不再是注释，
+{ 用户数据（var\data\、var\logs\）卸载时有意保留：Inno 默认只删除它安装过的文件。
+   ⚠ 这一行必须是 Pascal 注释（花括号），不能写 `;` —— [Code] 段之后 `;` 不再是注释，
   它会当成新例程的开头并报 "'BEGIN' expected"（已实测踩过）。 }

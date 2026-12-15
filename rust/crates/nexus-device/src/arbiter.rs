@@ -141,28 +141,6 @@ impl DeviceArbiter {
         }
     }
 
-    /// AI 实时模式：动作由识别引擎灌入，不走磁盘脚本。与 `start_script` 同一套仲裁语义。
-    pub fn start_live(&self, source: &str) -> SessionResult {
-        if self.quick.is_orgasm() {
-            return SessionResult {
-                ok: true,
-                deferred: true,
-                script: Some(source.to_string()),
-                error: None,
-                actions: None,
-            };
-        }
-        self.sync.start_live(source);
-        self.preset.stop();
-        SessionResult {
-            ok: true,
-            deferred: false,
-            script: Some(source.to_string()),
-            actions: Some(0),
-            error: None,
-        }
-    }
-
     pub fn start_preset(&self) -> Result<PresetState, String> {
         self.stop_all_except("preset"); // = 三件事里的"清脚本 + 停快捷动作"
         self.quick.discard_resume(); // 预设在播，视频再播放不许把爆发/缓动拉起来抢设备
@@ -198,4 +176,3 @@ impl DeviceArbiter {
         self.ch.set_allow_move(false);
     }
 }
-

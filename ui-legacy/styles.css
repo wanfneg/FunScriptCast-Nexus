@@ -551,30 +551,6 @@ select.input{ appearance:none; cursor:pointer; padding-right:30px;
 .switch input:disabled ~ .knob{ opacity:.45; }
 .adv-hint{ margin-top:12px; font-size:12px; color:var(--ink-3); }
 
-/* 分段控件：滑块位置由 app.js 按实际尺寸摆放（读 computed padding，不写死） */
-.seg{
-  position:relative; display:flex; padding:3px; border-radius:var(--r-sm);
-  border:1px solid var(--line); background:var(--raise);
-}
-/* 滑块位置与尺寸完全由 app.js 按实际计算值写入（读的是 computed padding，
-   不写死像素），所以这里只留定位原点和过渡。 */
-.seg-thumb{
-  position:absolute; top:0; left:0; width:0; height:0; border-radius:var(--r-xs);
-  background:var(--panel-2); border:1px solid var(--line-2);
-  box-shadow:var(--sh-1);
-  transition:transform var(--dur-base) var(--ease-spring), width var(--dur-base) var(--ease-spring);
-  pointer-events:none;
-}
-.seg button{
-  position:relative; z-index:1; height:26px; padding:0 14px; border:0; background:transparent;
-  color:var(--ink-3); font:600 11.5px/1 var(--f-ui); cursor:pointer; border-radius:var(--r-xs);
-  transition:color var(--dur-base);
-}
-.seg button:hover{ color:var(--ink-2); }
-.seg button[aria-selected="true"]{ color:var(--ink); }
-#syncLogSeg{ width:186px; margin-left:auto; }
-/* （#glossSeg/#motionSeg 三条死规则已删：指向的 DOM 不存在，2026-10 审查清理） */
-
 /* ---------------------------------------------------------------- 行 */
 .row{
   display:flex; align-items:center; gap:12px;
@@ -671,27 +647,6 @@ html[data-theme="light"] .gauge{ background:#f2f5fa; }
   font:600 10.5px/1 var(--f-mono); font-variant-numeric:tabular-nums;
 }
 
-.kv-v{ font-size:11.5px; margin-top:7px; color:var(--ink-2);
-  overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
-
-/* ---------------------------------------------------------------- 进度 */
-.progress{ height:3px; border-radius:var(--r-pill); background:var(--line); overflow:hidden; margin-top:14px; }
-.progress > i{
-  display:block; height:100%; width:0; border-radius:inherit;
-  background:linear-gradient(90deg, var(--accent), var(--accent-2));
-  transition:width var(--dur-base) var(--ease-out);
-}
-.progress.indet > i{ width:34% !important; animation:indet 1.25s var(--ease-in-out) infinite; }
-@keyframes indet{ 0%{ transform:translateX(-120%) } 100%{ transform:translateX(320%) } }
-
-/* ---------------------------------------------------------------- 提示块 */
-.notice{
-  display:flex; gap:10px; align-items:flex-start; padding:11px 13px;
-  border-radius:var(--r-sm); border:1px solid var(--line); background:var(--panel);
-  font-size:11.5px; line-height:18px; color:var(--ink-2);
-}
-.notice .ic{ width:15px; height:15px; margin-top:1px; }
-.notice.warn{ border-color:var(--warn-line); background:var(--warn-soft); color:var(--warn-text); }
 .hint{ color:var(--ink-3); font-size:11.5px; line-height:18px; margin-top:10px; max-width:46em; }
 
 /* ---------------------------------------------------------------- 时间线 */
@@ -878,29 +833,7 @@ html:fullscreen .vl-screen-path{ display:none; }
   background:rgba(255,255,255,.08); color:#dfe7f2; font-size:12px; line-height:24px; cursor:pointer;
   transition:background var(--dur-fast) var(--ease-out), border-color var(--dur-fast) var(--ease-out); }
 .vl-pill:hover{ background:rgba(255,255,255,.16); }
-.vl-pill.on{ background:rgba(93,169,255,.34); border-color:rgba(93,169,255,.7); color:#eaf3ff; }
 .vl-pill:disabled{ opacity:.4; cursor:default; }
-
-/* AI 识别预热遮罩：暂停画面 + 进度条 + 明确提示 */
-.vl-aiwarm{ position:absolute; inset:0; z-index:8; display:grid; place-items:center;
-  background:rgba(6,9,14,.72); backdrop-filter:blur(3px); }
-.vl-aiwarm[hidden]{ display:none; }
-.vl-aw-card{ min-width:320px; max-width:70%; padding:22px 26px; border-radius:14px;
-  background:rgba(18,23,32,.94); border:1px solid rgba(255,255,255,.12);
-  box-shadow:0 18px 48px rgba(0,0,0,.5); color:#e8eef7; text-align:center; }
-.vl-aw-title{ font-size:15px; font-weight:600; letter-spacing:.3px; margin-bottom:14px; }
-.vl-aw-bar{ height:4px; border-radius:999px; background:rgba(255,255,255,.12); overflow:hidden; }
-.vl-aw-bar > i{ display:block; height:100%; width:2%; border-radius:999px;
-  background:linear-gradient(90deg,#3ddc84,#5da9ff); transition:width .4s var(--ease-out); }
-.vl-aw-sub{ margin-top:12px; font-size:12.5px; opacity:.9; font-variant-numeric:tabular-nums; }
-.vl-aw-hint{ margin-top:6px; font-size:11.5px; opacity:.55; }
-.vl-aw-cancel{ margin-top:16px; height:28px; padding:0 16px; border-radius:999px; cursor:pointer;
-  border:1px solid rgba(255,255,255,.2); background:rgba(255,255,255,.06); color:#dfe7f2; font-size:12px; }
-.vl-aw-cancel:hover{ background:rgba(255,255,255,.14); }
-.vl-aw-cancel.primary{ border-color:transparent; color:#06210f; font-weight:600;
-  background:linear-gradient(180deg,#57e08c,#33c973); }
-.vl-aw-cancel.primary:hover{ filter:brightness(1.06); }
-.vl-aw-cancel[disabled]{ opacity:.55; cursor:default; }
 
 /* mini 热力条（手机端 MiniHeatStrip 同构）：只在控件隐藏（.idle）时出现，
    贴在画面底部 20px 内，含底部衬底渐变 + 8px 能量条 + 播放位置白线。 */
@@ -915,19 +848,6 @@ html:fullscreen .vl-screen-path{ display:none; }
   justify-content:flex-end; height:28px; }
 .vl-heatcurve{ position:absolute; left:6px; right:6px; bottom:14px; height:12px;
   width:calc(100% - 12px); pointer-events:none; opacity:.95; }
-
-/* AI 实时识别状态条（叠在播放器顶部，与底部控制栏同一套视觉语言） */
-.vl-aivision{ position:absolute; left:14px; top:12px; z-index:5; display:flex; align-items:center; gap:8px;
-  padding:7px 12px; border-radius:999px; background:rgba(6,9,14,.72);
-  backdrop-filter:blur(8px); color:#e8eef7; font-size:12px; letter-spacing:.2px;
-  border:1px solid rgba(255,255,255,.10); }
-.vl-aivision[hidden]{ display:none; }
-.vl-av-dot{ width:7px; height:7px; border-radius:50%; flex:none; background:#8a93a3; }
-.vl-av-dot.ok{ background:#3ddc84; box-shadow:0 0 8px rgba(61,220,132,.55); }
-.vl-av-dot.warm{ background:#f0b429; box-shadow:0 0 8px rgba(240,180,41,.5); }
-.vl-av-dot.err{ background:#ef4b4b; }
-.vl-av-m{ opacity:.66; font-variant-numeric:tabular-nums; }
-.vl-cbtn.on{ background:rgba(93,169,255,.30); color:#cfe4ff; }
 
 .vl-cbtn{ width:30px; height:30px; flex:none; display:grid; place-items:center; border:0; border-radius:50%;
   background:rgba(255,255,255,.12); color:#fff; cursor:pointer; transition:background var(--dur-fast); }
@@ -1066,44 +986,6 @@ html[data-motion="off"] .dev-spinner, html[data-motion="reduced"] .dev-spinner{
   min-width:0;
   transition:background var(--dur-fast), color var(--dur-fast);
 }
-/* ---- PC 直听字幕层（R122）：当前句词级浮现 + 最近定稿句（原文/译文双行） ---- */
-.lc-sub{
-  position:absolute; left:0; right:0; bottom:74px;
-  display:flex; flex-direction:column; align-items:center; gap:6px;
-  pointer-events:none; padding:0 24px; z-index:6;
-}
-.lc-lines{ display:flex; flex-direction:column; align-items:center; gap:4px; }
-/* 对齐手机端 AI 字幕样式（Screens.kt:2817-2825）：**无背景框**、白字 + 黑色
-   柔和阴影（Compose Shadow(black, blurRadius=12)）、居中。之前的深色圆角底块
-   是"悬浮窗"观感的来源（用户指出）。 */
-.lc-line{
-  /* 用户裁定（R128）：**只显示一行**——不折行，超宽也保持单行居中 */
-  white-space:nowrap; text-align:center; font-size:21px; line-height:1.5;
-  color:#fff;
-  text-shadow:0 0 4px rgba(0,0,0,.95), 0 0 9px rgba(0,0,0,.75), 0 1px 3px rgba(0,0,0,.9);
-}
-/* 提示行对齐手机端（Screens.kt:2809-2815）：白 86%、字号约为字幕的 0.55、无背景 */
-.lc-submsg{
-  max-width:88%; text-align:center; font-size:12px; line-height:1.6;
-  color:rgba(255,255,255,.86);
-  text-shadow:0 0 4px rgba(0,0,0,.85), 0 1px 2px rgba(0,0,0,.8);
-}
-.lc-submsg:empty{ display:none; }
-/* AI 字幕面板（R123·对齐手机端 AiPanelContent）：右下浮动，选语言即启动 */
-.lc-panel{
-  position:absolute; right:14px; bottom:96px; z-index:40;
-  background:rgba(10,12,18,.94); border:1px solid rgba(255,255,255,.12);
-  border-radius:10px; padding:10px; min-width:148px;
-  display:flex; flex-direction:column; gap:4px;
-}
-.lc-panel-t{ color:#e9edf6; font-size:12px; font-weight:600; padding:2px 6px 6px; }
-.lc-opt{
-  text-align:left; background:transparent; border:0; border-radius:6px;
-  color:#c8cfdd; font-size:13px; padding:7px 10px; cursor:pointer;
-}
-.lc-opt:hover{ background:rgba(255,255,255,.07); color:#fff; }
-.lc-opt.on{ background:var(--accent-soft, rgba(76,201,240,.14)); color:var(--accent,#4cc9f0); font-weight:600; }
-.lc-panel-hint{ color:rgba(200,207,221,.55); font-size:11px; padding:6px 6px 2px; max-width:190px; line-height:1.5; }
 
 /* 播放区固定 16:9（由 app.js fitVideoAspect 计算）；全屏时铺满，忽略内联尺寸 */
 html:fullscreen .vl-vwrap,

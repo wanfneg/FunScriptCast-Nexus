@@ -3,15 +3,13 @@
 
 职责：
   1. 拉起 / 停止 **DLNA 服务**（复用 vendor/dlna 的 DlnaApp + SSDPServer）
-  2. 拉起 / 停止 **AI 字幕服务子进程**（vendor/subtitle，独立进程，
-     停止即释放显存）
-  3. 托管前端静态资源 + 提供 JSON API（同一端口，纯 stdlib http.server，无额外依赖）
-  4. 持有设置与运行日志，供前端轮询
+  2. 托管前端静态资源 + 提供 JSON API（同一端口，纯 stdlib http.server，无额外依赖）
+  3. 持有设置与运行日志，供前端轮询
+  4. 托管 /api/v2（app/api）：媒体库等只读数据源
 
 设计要点：
-  - **单进程 + 一托盘**：DLNA 与 UI 同进程（import 复用，0.06s）；字幕服务是子进程，
-    崩溃/显存可独立回收。
-  - 所有阻塞操作（启动 DLNA、拉起子进程）都在后台线程里做，API 立刻返回，
+  - **单进程 + 一托盘**：DLNA 与 UI 同进程（import 复用，0.06s）。
+  - 阻塞操作（启动 DLNA 等）都在后台线程里做，API 立刻返回，
     前端靠 /api/state 轮询拿状态。
   - 无第三方 Web 框架：只用 http.server，内存开销小、启动快。
 """
@@ -40,6 +38,8 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
+from app import user_paths as _user_paths
+
 # 打包成 EXE（PyInstaller）后 __file__ 指向解包临时目录，必须用 exe 所在目录；
 # ui-legacy/ 与 vendor/ 作为**外置数据**跟 EXE 放一起，方便查看与替换，也避免每次
 # 启动解压几十 MB 到 %TEMP%。
@@ -47,71 +47,14 @@ FROZEN = bool(getattr(sys, "frozen", False))
 APP_DIR = Path(sys.executable).resolve().parent if FROZEN else Path(__file__).resolve().parent
 UI_DIR = APP_DIR / "ui-legacy"
 VENDOR_DIR = APP_DIR / "vendor"
-MODELS_DIR = APP_DIR / "models"
 
 # ---------------------------------------------------------------- 内置依赖路径
-# 两个原本独立运行的项目已 vendor 进本仓库：vendor/dlna（DLNA 服务）、
-# vendor/subtitle（ASR + 翻译服务）。模型与 venv 也随仓库自带，
-# 因此本应用不再依赖 E:\Development 下的任何其他目录。
+# DLNA 服务 vendor 在 vendor/dlna；媒体库/播放模块在 vendor/player 与 vendor/mpv。
 VRDLNA_DIR = Path(os.environ.get("VRDLNA_DIR", str(VENDOR_DIR / "dlna")))
-SUBTITLE_DIR = Path(os.environ.get("SUBTITLE_DIR", str(VENDOR_DIR / "subtitle")))
-VISION_DIR = Path(os.environ.get("VISION_DIR", str(VENDOR_DIR / "vision")))
 
-
-def _subtitle_python() -> Path:
-    """字幕服务用的解释器：自带 venv → 上级目录的 venv → PATH 上的 python。
-
-    字幕服务依赖 torch/uvicorn（约 5 GB），不随 EXE 打包，仍走 .venv 子进程。
-    artifacts/app 里的 EXE 单独拿出来跑时没有 .venv，会一路退到系统 Python 而缺依赖
-    （实测报 "No module named 'uvicorn'"）。
-
-    打包版额外看**上一级目录**的 .venv：artifacts/app 通常就放在源码仓库里，上一级
-    那个 .venv 是现成的，没必要再复制 5 GB 一份。这不是"自包含"，所以挑中的
-    来源会记进日志，免得以后误以为这个包拷到别的机器也能跑。
-    """
-    global SUBTITLE_PY_SOURCE
-    env = os.environ.get("NEXUS_PY")
-    if env:
-        SUBTITLE_PY_SOURCE = "环境变量 NEXUS_PY"
-        return Path(env)
-    # 自包含安装（installer）自带轻量运行时：embeddable Python + fastapi/uvicorn/
-    # numpy（audiocpp 主路径不需要 torch）。放第一位，
-    # 命中即"自包含"，不再借用任何外部 .venv。
-    candidates = [
-        (APP_DIR / "runtime" / "python.exe", "自带运行时（自包含安装）"),
-        (APP_DIR / ".venv" / "Scripts" / "python.exe", "应用目录自带的 .venv"),
-        (APP_DIR / ".venv" / "bin" / "python", "应用目录自带的 .venv"),
-    ]
-    if FROZEN:
-        candidates += [
-            (APP_DIR.parent / ".venv" / "Scripts" / "python.exe", "上一级目录的 .venv（非自包含）"),
-            (APP_DIR.parent / ".venv" / "bin" / "python", "上一级目录的 .venv（非自包含）"),
-        ]
-    for c, src in candidates:
-        if c.exists():
-            SUBTITLE_PY_SOURCE = src
-            return c
-    found = shutil.which("python") or shutil.which("python3")
-    if found:
-        SUBTITLE_PY_SOURCE = f"PATH 上的 python（多半缺依赖）：{found}"
-        return Path(found)
-    SUBTITLE_PY_SOURCE = "当前解释器（不可用）"
-    return Path(sys.executable)
-
-
-# 解释器是从哪儿来的（启动时记进日志，便于判断这个包是不是自包含）
-SUBTITLE_PY_SOURCE = ""
-SUBTITLE_VENV_PY = _subtitle_python()
 
 # ---------------------------------------------------------------- 端口
 UI_API_PORT = int(os.environ.get("FS_HOST_PORT", "8790"))   # 前端 + API（仅环回）
-SUBTITLE_PORT = int(os.environ.get("FS_SUBTITLE_PORT", "8756"))
-VISION_PORT = int(os.environ.get("FS_VISION_PORT", "8757"))
-# 头显（Quest/PICO）专用接口：绑 0.0.0.0，但只放开三个路由。
-# 为什么不把 8790 直接绑到局域网：那上面还有设置、设备同步、adb、退出……
-# 单独一个端口 + 单独一个 Handler，按构造就不可能误暴露，而不是靠一处
-# "记得判断 client_address"的检查（漏一处就全开）。
-LAN_API_PORT = int(os.environ.get("FS_HOST_LAN_PORT", "8791"))
 DLNA_PORT_DEFAULT = 8899
 
 log = logging.getLogger("host")
@@ -129,31 +72,9 @@ class Runtime:
         self.dlna_starting = False
         # start/stop 代数：stop 时 +1，start worker 登记结果前核对——不一致说明
         # 期间用户点了停止，worker 必须撤下刚起的服务，而不是"停了个寂寞"后
-        # 照样把它留下来（DLNA 与字幕子进程同一套机制）。
+        # 照样把它留下来。
         self.dlna_gen = 0
         self.dlna_error = ""
-        self.sub_proc: subprocess.Popen | None = None
-        self.sub_starting = False
-        self.sub_gen = 0
-        self.sub_error = ""
-        self.sub_ready = False
-        self.sub_last_probe = 0.0
-        # 我们 spawn 字幕服务的时刻。用来判断 8756 上应答的到底是不是自己人：
-        # 孤儿一定是在我们启动**之前**就存在的（见 _service_ours）。
-        self.sub_spawn_ts = 0.0
-        # AI 实时识别（vendor/vision）——与字幕同一套子进程机制
-        self.vis_proc: subprocess.Popen | None = None
-        self.vis_starting = False
-        self.vis_gen = 0
-        self.vis_error = ""
-        self.vis_ready = False
-        self.vis_spawn_ts = 0.0
-        self.vis_auto = True                # 播放时自动拉起（用户可关）
-        # 识别运行时的后台安装状态（建 venv + pip install torch 等，约 3-5GB）
-        self.vis_rt_state = "absent"        # absent/installing/done/error
-        self.vis_rt_pct = 0
-        self.vis_rt_error = ""
-        self.vis_rt_proc: subprocess.Popen | None = None
         self.logs: list[dict] = []          # {ts, level, msg}
         self.dlna_logs: list[str] = []
 
@@ -175,90 +96,15 @@ RT = Runtime()
 
 
 # ---------------------------------------------------------------- 用户数据路径
-# 会变的用户数据（配置 / 设置 / DLNA 数据 / 日志 / 模型缓存）一律落
-# **安装目录**：`<安装目录>\data\`、`\models\`、`\logs\`。用户装到 D 盘就全在 D 盘，
-# C 盘一个字节都不落（`%APPDATA%`、`%USERPROFILE%\.cache` 都不用）。
-#
-# 为什么是安装目录而不是 `%APPDATA%`：两处寿命会造成"程序在 D 盘、数据在 C 盘"——
-# ① 大文件（模型缓存）照样压 C 盘；② 用户删掉安装目录却发现设置还在，看起来像没删干净；
-# ③ 便携/换机时只拷安装目录会丢配置。放 `data\` 子目录后与代码分离，于是升级安装不必
-# 再为运行数据写"摘出→回填"特例（安装器不安装、也不删 data\，自然保留）。
-# 规则**只写一份**，在 `vendor\subtitle\user_paths.py`（服务端也 import 它）。
-def _user_paths_mod():
-    """懒加载 user_paths（服务端同款规则）。失败则回退安装目录，不影响宿主起来。"""
-    try:
-        if str(SUBTITLE_DIR) not in sys.path:
-            sys.path.insert(0, str(SUBTITLE_DIR))
-        import user_paths
-        return user_paths
-    except Exception as e:
-        log.warning("用户数据路径模块不可用（回退安装目录）：%s", e)
-        return None
-
-
-def subtitle_cfg_path() -> Path:
-    """字幕服务配置文件：用户数据目录优先，缺失时是安装目录模板（只读兜底）。"""
-    up = _user_paths_mod()
-    if up is not None:
-        try:
-            return up.config_path(SUBTITLE_DIR)
-        except Exception:
-            pass
-    return SUBTITLE_DIR / "config.json"
-
-
-# 运行数据目录：**安装目录下的 data\**（不是 %APPDATA%！装到 D 盘就全在 D 盘）。
-# 判据只有一份，在 vendor\subtitle\user_paths.py；这里问它，问不到才走同口径兜底
-# （打包版万一没带上 user_paths.py 时仍能起来）。
+# 会变的用户数据（设置等）统一落 <安装目录>\var\：规则只写一份，在 app\user_paths.py。
+# 旧版安装在根目录下的 data/logs/run/backup 会在首次访问时自动迁入 var\。
 def data_dir() -> Path:
-    up = _user_paths_mod()
-    if up is not None:
-        try:
-            return Path(up.user_dir())
-        except Exception:
-            pass
-    return Path(os.environ.get("NEXUS_USER_DIR") or (APP_DIR / "var" / "data"))
-
-
-def _sub_path(fn: str, fallback: Path) -> Path:
-    """问 user_paths 要一个目录，问不到就用同口径兜底（打包版万一没带 user_paths.py）。"""
-    up = _user_paths_mod()
-    if up is not None:
-        try:
-            return Path(getattr(up, fn)())
-        except Exception:
-            pass
-    try:
-        fallback.mkdir(parents=True, exist_ok=True)
-    except OSError:
-        pass
-    return fallback
-
-
-def _download_dir() -> Path:
-    """模型/运行时压缩包的暂存目录（见 user_paths.download_dir 的说明）。"""
-    return _sub_path("download_dir", MODELS_DIR / "_download")
+    return _user_paths.user_dir()
 
 
 DATA_DIR = data_dir()
-LOGS_DIR = _sub_path("logs_dir", APP_DIR / "var" / "logs")   # 日志规则也只在 user_paths 里写一份
+LOGS_DIR = _user_paths.logs_dir()
 
-# HF 缓存（whisper 兜底模型约 1.4GB）也必须在安装目录里，否则装到 D 盘也压 C 盘。
-# **必须在 import huggingface_hub 之前设**（hub 在 import 时把缓存路径读成常量）。
-# 子进程通过 env=dict(os.environ) 继承，服务端无需另行设置。
-HF_CACHE_DIR = None
-try:
-    _up_for_hf = _user_paths_mod()
-    HF_CACHE_DIR = Path(_up_for_hf.apply_hf_env()) if _up_for_hf is not None \
-        else Path(os.environ.setdefault("HF_HOME", str(MODELS_DIR / "hf-cache")))
-except Exception as _e:      # pragma: no cover - 环境异常时不拦住宿主启动
-    HF_CACHE_DIR = Path(os.environ.get("HF_HOME", ""))
-    log.warning("HF 缓存目录设置失败（忽略）：%s", _e)
-
-
-# 字幕缓存（cache\subtitles，同一视频看第二遍不重跑 ASR）与翻译层磁盘缓存
-# （cache\translate）已按需求整体移除（Round 53）：每次播放都重新识别，
-# 改管线/改配置立即全部生效，不存在旧结果被"当基线加载"的问题。
 
 # ---------------------------------------------------------------- 版本
 def _is_dev_copy() -> bool:
@@ -290,7 +136,7 @@ def app_version() -> dict:
 
 
 # ================================================================ 设置
-# 设置也放**安装目录** `data\`（与 config.json 同处，见 DATA_DIR 的注释）。
+# 设置也放**安装目录**下的 `var\data\`（规则见 app/user_paths.py）。
 # 曾经在 `%APPDATA%\FunScriptCast-Nexus\`：那会造成"程序在 D 盘、数据在 C 盘"两处寿命，
 # 用户删掉安装目录后发现设置还在，看起来像没删干净（R48 用户实际报的就是这个观感）。
 SETTINGS_FILE = DATA_DIR / "integrated_settings.json"
@@ -298,16 +144,14 @@ SETTINGS_FILE = DATA_DIR / "integrated_settings.json"
 _LEGACY_SETTINGS_FILE = (Path(os.environ.get("APPDATA") or str(Path.home()))
                          / "FunScriptCast-Nexus" / "integrated_settings.json")
 
-# 设置/字幕配置是「读整个文件→改→写整个文件」，HTTP 服务又是多线程的（UI 连续
+# 设置文件是「读整个文件→改→写整个文件」，HTTP 服务又是多线程的（UI 连续
 # 单字段 POST 很常见），不加锁时后写者会拿旧快照覆盖先写者的字段。
 _SETTINGS_LOCK = threading.RLock()
-# config.json（字幕服务配置）的写锁（同一原因；与设置文件分开，互不阻塞）
-_SUBTITLE_FILE_LOCK = threading.RLock()
 # 非空 = 设置文件存在但解析失败（由 load_settings 写、save_settings 读）：
 # 此时内存里是默认值，绝不能拿它当基底整文件覆盖回去。
 _SETTINGS_READ_ERROR = ""
 # 解析成功的设置按 (mtime_ns, size) 缓存（R68）：一次 /api/state 轮询要调
-# load_settings 3~4 次（state 本体 + SYNC.public + 两个 slot），全都是全量
+# load_settings 多个读取点（如 /api/state），全都是全量
 # 读盘 + JSON 解析。缓存只存解析结果，返回时浅拷贝（调用方只整体改键、
 # 不就地改列表，dlna_roots 额外拷一层兜底）；save 走 os.replace，mtime
 # 必变，缓存自然失效。读失败（_SETTINGS_READ_ERROR）**不缓存**——
@@ -323,20 +167,12 @@ DEFAULT_SETTINGS = {
     "launch_on_boot": False,
     "theme": "light",
     "motion": "full",
-    "subtitle_auto_start": False,
     "library_roots": [],
     "video_link": {},
     "mini_heatmap": True,   # 控件隐藏时的画面底部 mini 热力条（对齐手机端 miniHeatmapEnabled）
-    # AI 识别服务用的 Python（空=自动探测）。按后端需要 numpy+onnxruntime（onnx）
-    # 或 torch 等（torch）；也可以在这里指到自己已有的解释器。
-    "vision_python": "",
     "script_folder": "",
     "video_folder": "",
-    "device_folder": "/sdcard/Movies",
-    "device_folder_script": "/sdcard/Funscript",
-    "device_folder_video": "/sdcard/Movies",
-    "sync_force_full": False,
-    # ---- 设备通道（M2）：快捷动作 / 预设 / 脚本同步 ----
+    # ---- 设备通道（M2）：快捷动作 / 预设 ----
     "device": {
         "script_sync": True,            # 播视频时用 funscript 驱动设备
         "preset_speed": 100,            # 预设播放速度（手机端 presetSpeed 默认 100）
@@ -347,7 +183,6 @@ DEFAULT_SETTINGS = {
         "slow": {"min_percent": 0, "max_percent": 100, "max_speed": 100,
                  "idle_detect_seconds": 5, "link_percent": False},
     },
-    "sync_delete_extra": False,
 }
 
 
@@ -426,7 +261,7 @@ def load_settings() -> dict:
     except Exception as e:
         # "文件不存在"（给默认值是对的）和"文件存在却读不出来"（给默认值就是错的）
         # 必须分开：后者会让下一次 save_settings（它以本函数返回值作整文件写盘基底）
-        # 把"默认值 + 本次改动"落盘，用户的媒体根/同步目录/设置被永久抹掉。
+        # 把"默认值 + 本次改动"落盘，用户的媒体根/设置被永久抹掉。
         # 打包版没有控制台，log.warning 谁也看不见——所以还要把状态传给 save_settings。
         _SETTINGS_READ_ERROR = f"{type(e).__name__}: {e}"
         log.warning("读取设置失败：%s", e)
@@ -460,7 +295,7 @@ def load_settings() -> dict:
 
 
 def _migrate_settings_location() -> None:
-    """把 R48 放在 `%APPDATA%` 的设置迁到安装目录 `data\\`（只在新位置没有时）。
+    """把 R48 放在 `%APPDATA%` 的设置迁到安装目录 `var\\data\\`（只在新位置没有时）。
 
     用户最容易察觉"数据丢没丢"的就是这里（DLNA 共享目录、主题、开机自启都在内），
     所以迁移必须发生在**任何一次 save_settings 之前**——否则新位置会先被默认值写出来，
@@ -501,8 +336,7 @@ def _migrate_settings() -> None:
 
 
 # 会被当成路径的键：写入前统一规整
-PATH_KEYS = ("script_folder", "video_folder", "device_folder",
-             "device_folder_script", "device_folder_video")
+PATH_KEYS = ("script_folder", "video_folder")
 # 用户可能带上的引号：半角成对、以及中文输入法的全角引号
 _QUOTES = ('"', "'", "“", "”", "‘", "’")
 
@@ -623,8 +457,8 @@ def save_settings(patch: dict) -> dict:
             os.replace(tmp, SETTINGS_FILE)
         except Exception as e:
             # 写盘失败必须如实上报（F11）：此前仅 log.warning 后照常返回内存结果，
-            # /api/settings 把它包进外层 ok:true，前端据此清 dirty——保存明明没成功，
-            # 同步却按屏幕上"看似已保存"的目录开工（sync_delete 还可能删文件）。
+# /api/settings 把它包进外层 ok:true，前端据此清 dirty——保存明明没成功，
+# 后续却仍按旧设置继续运行。
             msg = f"设置写盘失败：{type(e).__name__}: {e}"
             log.warning(msg)
             RT.add_log(msg, "err")
@@ -777,907 +611,9 @@ def dlna_running() -> bool:
         return RT.dlna_server is not None
 
 
-# ================================================================ 字幕服务子进程
-def sub_port_open(timeout: float = 0.4) -> bool:
-    try:
-        with socket.create_connection(("127.0.0.1", SUBTITLE_PORT), timeout=timeout):
-            return True
-    except Exception:
-        return False
-
-
-def sub_health() -> dict | None:
-    """直接问服务端 /health（1s 超时）。"""
-    try:
-        with urllib.request.urlopen(f"http://127.0.0.1:{SUBTITLE_PORT}/health", timeout=1.0) as r:
-            return json.loads(r.read().decode("utf-8"))
-    except Exception:
-        return None
-
-
-_tr_stats_cache = {"ts": 0.0, "data": {}}
-
-
-def sub_translate_stats() -> dict:
-    """翻译层累计统计（批量/纠错/兜底）。2s 缓存，避免轮询压力。"""
-    now = time.time()
-    if now - _tr_stats_cache["ts"] < 2.0:
-        return _tr_stats_cache["data"]
-    data = {}
-    try:
-        with urllib.request.urlopen(
-                f"http://127.0.0.1:{SUBTITLE_PORT}/translate/stats", timeout=1.0) as r:
-            data = json.loads(r.read().decode("utf-8"))
-    except Exception:
-        data = {}
-    _tr_stats_cache.update(ts=now, data=data)
-    return data
-
-
-def sub_translate_selftest(text: str = "") -> dict:
-    """让字幕服务用当前配置真翻一句（UI「测试」按钮）。
-
-    超时给足（云端首字可能十几秒），但仍是有上限的探测，不会挂死。
-    """
-    q = urllib.parse.urlencode({"text": text}) if text else ""
-    url = f"http://127.0.0.1:{SUBTITLE_PORT}/translate/selftest" + (f"?{q}" if q else "")
-    try:
-        with urllib.request.urlopen(url, timeout=60) as r:
-            return json.loads(r.read().decode("utf-8"))
-    except urllib.error.HTTPError as e:
-        body = ""
-        try:
-            body = e.read().decode("utf-8", "replace")[:300]
-        except Exception:
-            pass
-        return {"ok": False, "error": f"字幕服务 HTTP {e.code}：{body or e.reason}"}
-    except Exception as e:
-        return {"ok": False, "error": f"字幕服务不可达（{type(e).__name__}: {e}）——先点「启动字幕服务」"}
-
-
-def _mask_translate_secrets(cfg: dict) -> dict:
-    """把 translate.*.api_key 打码后再回给前端（key 仍以明文存在本地 config.json）。
-
-    只标记"是否已设置"+末 4 位，前端据此显示占位符；保存时若前端回传的是打码值则忽略，
-    避免把掩码写回配置（见 /api/subtitle/config 的写回逻辑）。
-    """
-    out = json.loads(json.dumps(cfg or {}, ensure_ascii=False))
-    tr = out.get("translate") or {}
-    for sect in ("openai", "ollama", "local"):
-        s = tr.get(sect)
-        if isinstance(s, dict) and s.get("api_key"):
-            k = str(s["api_key"])
-            s["api_key"] = ""
-            s["api_key_set"] = True
-            s["api_key_tail"] = k[-4:] if len(k) >= 4 else "****"
-    return out
-
-
-def _strip_masked_keys(patch: dict) -> dict:
-    """写回配置前，把"打码过的"api_key 字段删掉（前端不清空输入框就不该覆盖真 key）。
-
-    判据：值里带 "*" 或等于回给前端的空串 + api_key_set 标记。
-    """
-    tr = (patch or {}).get("translate")
-    if not isinstance(tr, dict):
-        return patch
-    for sect in ("openai", "ollama", "local"):
-        s = tr.get(sect)
-        if isinstance(s, dict) and "api_key" in s:
-            v = str(s.get("api_key") or "")
-            if not v.strip() or "*" in v:
-                s.pop("api_key", None)
-    return patch
-
-
-def _service_ours(health: dict | None) -> bool:
-    """8756 上应答的服务，是不是本程序拉起来的那个。
-
-    **不能用 PID 比**：Windows 上 venv 里的 python.exe 只是个启动器，它会再起一个
-    基础解释器来跑脚本，真正跑 uvicorn、应答 /health 的是那个**子进程**。
-    拿我们 spawn 到的 PID 去比永远对不上，会把自家服务误判成外来的
-    （本机就踩了这个坑：干净启动也报 foreignPid）。
-
-    判据是"服务自报的启动时刻 vs 我们 spawn 的时刻"——孤儿必然早于我们启动：
-      · sub_spawn_ts == 0 → 本次宿主从没启动过服务，那 8756 上的一定是别人的；
-      · started_at 缺失（老版本服务）→ 无从判断，当作自己人，宁可少报警。
-    """
-    if not health or not isinstance(health, dict):
-        # 非 dict 的 /health 返回体（别的程序占着 8756、或返回一个 JSON 数组/标量）
-        # 走 .get 会直接抛 AttributeError。这里判"不是自己人"而不是抛出去：
-        # 调用方 sub_start() 在异常下会把 sub_starting 永久卡住（见那里的注释）。
-        return False
-    with RT.lock:
-        spawn = RT.sub_spawn_ts
-    started = health.get("started_at")
-    if not spawn:
-        return False                # 我们没起过 → 不可能是自己人
-    if not started:
-        return True                 # 判不了，别误报
-    try:
-        return float(started) >= float(spawn) - 1.0
-    except (TypeError, ValueError):
-        # started_at 不是数字（例如对方回 ISO 字符串）→ 判不了。
-        # 与 762-763 同一取舍：判不出来时当作自己人，宁可少报警也不要误杀。
-        return True
-
-
-def foreign_service() -> dict | None:
-    """8756 上的服务是不是**别人**在跑（不是本程序拉起来的那个）。
-
-    为什么必须查：只看"端口开着"会被上次异常退出残留的进程骗过去——
-    那时 `sub_state()` 会报 ready，头显就会跳过等待、把音频发给一个陈旧进程，
-    而那个进程用的是它启动时的旧 config，改过的设置全都不生效。
-    本机反复 Stop-Process 杀宿主留下的就是这种残留（子进程会活下来）。
-    """
-    if not sub_port_open():
-        return None
-    health = sub_health()
-    if not health or _service_ours(health):
-        return None
-    return {"pid": health.get("pid"), "started_at": health.get("started_at")}
-
-
-def sub_start() -> dict:
-    with RT.lock:
-        if RT.sub_proc and RT.sub_proc.poll() is None:
-            return {"ok": True, "already": True}
-        if RT.sub_starting:
-            return {"ok": True, "starting": True}
-        RT.sub_starting = True
-        RT.sub_error = ""
-        gen = RT.sub_gen
-
-    # 端口已被别的进程占着：再拉一个也是徒劳（uvicorn 绑不上端口会立刻退出），
-    # 直接复用它并如实标注，别制造一个"刚起来就死"的子进程。
-    # ⚠️ 这一步会去读 8756 的 /health，必须在 sub_starting=True 之后**兜住异常**：
-    # 此前它裸奔，一抛就冒到 HTTP 层返回 500，而 sub_starting 永不复位 ——
-    # 之后每次启动都在 787-788 被短路成"启动中"，字幕服务直到重启宿主都起不来。
-    try:
-        f = foreign_service()
-    except Exception as e:
-        with RT.lock:
-            RT.sub_starting = False
-        RT.add_log(f"探测 8756 上已有服务失败：{type(e).__name__}: {e}", "err")
-        return {"ok": False, "error": f"探测已有服务失败：{type(e).__name__}: {e}"}
-    if f:
-        with RT.lock:
-            RT.sub_starting = False
-        RT.add_log(f"8756 上已有其他字幕服务在跑（PID {f['pid']}），直接复用；"
-                   f"它不是本程序启动的，改过设置可能需要先结束它", "warn")
-        return {"ok": True, "foreign": True, "reused": True, "pid": f["pid"]}
-
-    def worker() -> None:
-        try:
-            py = SUBTITLE_VENV_PY
-            if FROZEN and py.resolve() == Path(sys.executable).resolve():
-                raise RuntimeError(
-                    "找不到 Python 解释器：字幕服务需要 torch，不随 EXE 打包。"
-                    f"请把 .venv 目录复制到 {APP_DIR}，或设置环境变量 NEXUS_PY 指向 python.exe"
-                )
-            if not SUBTITLE_DIR.exists():
-                raise RuntimeError(f"字幕服务目录不存在：{SUBTITLE_DIR}")
-            # 先确认这个解释器真的跑得起来字幕服务。
-            # artifacts/app 里没有 .venv 时 _subtitle_python() 会退回系统 Python，
-            # 而它多半没装 uvicorn——不先探一下的话，用户看到的是一句
-            # "No module named 'uvicorn'"，完全指不出该做什么（本机实测过）。
-            probe = subprocess.run([str(py), "-c", "import uvicorn, fastapi"],
-                                   capture_output=True, text=True, timeout=40,
-                                   creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-            if probe.returncode != 0:
-                tail = ""
-                for ln in reversed((probe.stderr or "").strip().splitlines()):
-                    if ln.strip():
-                        tail = ln.strip()
-                        break
-                raise RuntimeError(
-                    f"解释器 {py} 缺依赖（uvicorn/fastapi）{('：' + tail) if tail else ''}。"
-                    f"把本仓库的 .venv 复制到 {APP_DIR}，"
-                    f"或设环境变量 NEXUS_PY 指向装好依赖的 python.exe"
-                )
-            flags = 0
-            if os.name == "nt":
-                flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-            env = dict(os.environ)
-            # 子进程的 stdout 由本文件按 UTF-8 解码（Popen(encoding="utf-8")），但
-            # Windows 下 Python 管道输出默认走系统 locale（中文系统 = GBK）——不钉死
-            # 成 UTF-8 的话，中文日志到这边全是乱码，空闲回收的"释放模型并退出"
-            # 特征匹配失败，正常回收会被误报成异常退出（R54 实测通过是因为当时
-            # 宿主从开发终端拉起、继承了 PYTHONUTF8=1，用户双击启动时没有）。
-            # 只钉 stdio，不动文件系统编码（那会影响 open() 默认编码，风险面大）。
-            env.setdefault("PYTHONIOENCODING", "utf-8")
-            # 模型由 config.json 决定（服务端会把相对路径按自身目录解析），
-            # 所以这里只在 config 完全没写模型时才兜底注入绝对路径。
-            try:
-                _cfg = json.loads(subtitle_cfg_path().read_text(encoding="utf-8"))
-                _asr = _cfg.get("asr") or {}
-                # ⚠ 真正的键是 `asr.audiocpp.model`（audiocpp 后端读的就是它）；
-                # `asr.model` 是本文件早先版本/模板里的遗留键，这里作为兼容一起看。
-                # 此前只读 `asr.model`，而模板里根本没这个键 ⇒ 判断恒为"没写"，
-                # 那个 setdefault 永远执行，可全仓又没有任何代码读 ASR_MODEL
-                # —— 设计意图整体落空（评审 F04）。现在两边都对上了：
-                # 本文件读对键，audiocpp_backend 也把 ASR_MODEL 纳入模型路径兜底。
-                _m = str((_asr.get("audiocpp") or {}).get("model")
-                         or _asr.get("model") or "").strip()
-            except Exception:
-                _m = ""
-            if not _m and MODELS_DIR.exists():
-                env.setdefault("ASR_MODEL", str(MODELS_DIR / "Qwen3-ASR-0.6B"))
-            # 记下 spawn 时刻：判断 8756 上应答的是不是自己人就靠它
-            # （服务自报的 started_at 若早于这个时刻，说明是上次残留的）。
-            with RT.lock:
-                RT.sub_spawn_ts = time.time()
-                if gen != RT.sub_gen:      # 探测依赖期间用户点了停止
-                    cancelled = True
-                else:
-                    cancelled = False
-            if cancelled:
-                with RT.lock:
-                    RT.sub_starting = False
-                RT.add_log("字幕服务启动完成前收到停止请求，已取消", "info")
-                return
-            # 用管道接住子进程输出：起来就挂（缺依赖等）时能给出可读原因
-            proc = subprocess.Popen(
-                [str(py), "run_server.py", "--port", str(SUBTITLE_PORT)],
-                cwd=str(SUBTITLE_DIR),
-                env=env,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                creationflags=flags,
-            )
-            with RT.lock:
-                if gen != RT.sub_gen:      # Popen 期间收到停止 → 立刻带走刚拉起的进程
-                    RT.sub_starting = False
-                    stale = True
-                else:
-                    RT.sub_proc = proc
-                    RT.sub_starting = False
-                    stale = False
-            if stale:
-                _kill_tree(proc.pid)
-                RT.add_log("字幕服务启动完成前收到停止请求，已撤下刚拉起的进程", "info")
-                return
-            RT.add_log(f"字幕服务已启动", "ok")
-            _watch_subtitle(proc)
-        except Exception as e:
-            with RT.lock:
-                RT.sub_starting = False
-                RT.sub_error = f"{type(e).__name__}: {e}"
-            RT.add_log(f"字幕服务启动失败：{RT.sub_error}", "err")
-
-    threading.Thread(target=worker, daemon=True, name="sub-start").start()
-    return {"ok": True, "starting": True}
-
-
-def _watch_subtitle(proc: "subprocess.Popen") -> None:
-    """读子进程输出；若 3 秒内就退出，把最后几行输出作为错误上报。
-
-    字幕服务依赖 torch/uvicorn 等，环境不全时往往秒退，静默 DEVNULL 会让
-    界面一直显示「加载中」，所以这里保留最近输出用于诊断。
-    """
-    tail: list[str] = []
-
-    def reader() -> None:
-        try:
-            assert proc.stdout is not None
-            for line in proc.stdout:
-                line = line.rstrip()
-                if line:
-                    tail.append(line)
-                    if len(tail) > 40:
-                        del tail[: len(tail) - 40]
-        except Exception:
-            pass
-
-    t = threading.Thread(target=reader, daemon=True, name="sub-out")
-    t.start()
-    # 记下本进程的代数：判断"这次退出是不是我们自己造成的"要用它（评审 F03）
-    with RT.lock:
-        gen0 = RT.sub_gen
-    # 3 秒后检查是否已经退出
-    for _ in range(12):
-        time.sleep(0.25)
-        if proc.poll() is not None:
-            break
-    if proc.poll() is not None:
-        # **必须核对归属**（评审 F03）：启动后 3 秒内点「停止」时，sub_stop 会先
-        # `RT.sub_proc = None`、再 `sub_gen += 1`、然后 taskkill 掉**正是 watcher 手里的
-        # 这个 proc** —— 旧实现无条件写 sub_error 并记「启动失败」，把用户的主动停止报成
-        # 故障，状态还停在 error 直到下次启动。同函数后段（运行中崩溃那条）本来就有这套
-        # 核对，唯独这条早退路径漏了。
-        # 顺带修掉第二个隐患：无核对的 `RT.sub_proc = None` 若落在新一轮 sub_start 的
-        # Popen 登记之后，会把**新进程的句柄**抹掉。
-        with RT.lock:
-            ours = (RT.sub_proc is proc) and gen0 == RT.sub_gen
-            if ours:
-                RT.sub_error = f"子进程退出（code {proc.returncode}）" \
-                               f"：{' / '.join(tail[-3:]) or '无输出'}"
-                RT.sub_proc = None
-        if not ours:
-            return                      # 主动停止（或已被新一轮启动接管）：静默收场
-        RT.add_log(f"字幕服务启动失败：{RT.sub_error}", "err")
-        return
-    # 撑过启动窗口：继续盯到进程退出为止。正常停止（sub_stop）会使代数 +1 或
-    # 清掉 sub_proc，此时静默收场；否则就是**运行中崩溃**——此前这一段完全无
-    # 监控：无日志、无事件，状态回落成"已停止"，用户无法区分"没启动过"和
-    # "跑到一半崩了"（崩溃输出也拿不到）。
-    with RT.lock:
-        gen = RT.sub_gen
-    rc = proc.wait()
-    with RT.lock:
-        ours = RT.sub_proc is proc
-        if ours:
-            RT.sub_proc = None
-            RT.sub_ready = False
-    if ours and gen == RT.sub_gen and not TRAY.quitting:
-        detail = " / ".join(tail[-3:]) or "无输出"
-        # 空闲回收是**设计内的正常退出**（服务端打点"空闲 X 分钟 ≥ Y 分钟，释放模型
-        # 并退出"，code 0）。R54 起回收阈值缩到分钟级，这是高频正常路径——再报成
-        # "异常退出"就是误导（用户会以为出了故障）。识别到回收特征时只留一条普通
-        # 事件，状态落回"已停止"。
-        if rc == 0 and "释放模型并退出" in detail:
-            RT.add_log("字幕服务空闲超时已自动回收（显存已释放；下次使用会自动再启动）", "info")
-            return
-        with RT.lock:
-            RT.sub_error = f"字幕服务运行中退出（code {rc}）：{detail}"
-        RT.add_log(f"字幕服务异常退出：{RT.sub_error}", "err")
-
-
-def _port_owner_pids(port: int) -> list:
-    """占用某端口的 PID 列表（解析 netstat，不引第三方依赖）。"""
-    if os.name != "nt":
-        return []
-    try:
-        out = subprocess.run(["netstat", "-ano", "-p", "TCP"],
-                             capture_output=True, text=True, timeout=10,
-                             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)).stdout
-    except Exception:
-        return []
-    if not out:
-        return []   # R124：netstat 偶发返回 None/空（窗口站分离等），别在 splitlines 上崩
-    pids: list = []
-    for line in out.splitlines():
-        p = line.split()
-        if len(p) >= 5 and p[1].endswith(f":{port}") and p[3] == "LISTENING":
-            try:
-                pid = int(p[4])
-            except ValueError:
-                continue
-            if pid not in pids:
-                pids.append(pid)
-    return pids
-
-
-def _proc_name(pid: int) -> str:
-    """进程映像名（小写）。用来确认要杀的是不是 audiocpp 后端，别误伤。"""
-    if os.name != "nt":
-        return ""
-    try:
-        out = subprocess.run(["tasklist", "/FI", f"PID eq {pid}", "/NH", "/FO", "CSV"],
-                             capture_output=True, text=True, timeout=10,
-                             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)).stdout
-        line = out.strip().splitlines()[0] if out.strip() else ""
-        return line.split(",")[0].strip().strip('"').lower()
-    except Exception:
-        return ""
-
-
-def _kill_tree(pid: int) -> None:
-    """结束进程**及整棵子树**。
-
-    必须带 /T：字幕服务的 audiocpp 后端是孙子进程，而 Windows 上
-    `terminate()` 走的是 TerminateProcess——它不给 Python 执行 lifespan 收尾的
-    机会，于是 `stop_server()` 永远不会被调用。实测停止字幕服务后
-    audiocpp_server 仍活着，带着 3 GB 内存并继续占着 8083 端口。
-    """
-    if os.name == "nt":
-        try:
-            subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"],
-                           capture_output=True, timeout=20,
-                           creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-            return
-        except Exception as e:
-            log.warning("taskkill 失败（PID %s）：%s", pid, e)
-    try:
-        os.kill(pid, signal.SIGTERM)
-    except Exception:
-        pass
-
-
-def _audiocpp_port() -> int:
-    """audiocpp 后端端口，从字幕服务配置里读（读不到用 8083）。"""
-    try:
-        cfg = json.loads(subtitle_cfg_path().read_text(encoding="utf-8"))
-        return int((cfg.get("asr") or {}).get("audiocpp", {}).get("port") or 8083)
-    except Exception:
-        return 8083
-
-
-def reap_orphan_audiocpp(wait_start_sec: float = 0.0) -> int:
-    """收拾"在跑但没有字幕服务在用"的 audiocpp 后端，返回清掉的个数。
-
-    宿主被强杀时它会变成孤儿（见 _kill_tree 的说明），带着约 3 GB 内存常驻。
-
-    `wait_start_sec`（评审 F05）：启动体检专用——先等字幕服务的启动尝试**落定**再判断。
-    为什么必须等：uvicorn 是**先跑 lifespan.startup() 再绑端口**，而 audiocpp 的模型加载
-    要几十秒；这段窗口里 `sub_port_open()` 是假，按"端口没开 = 没人用"去 reap，就会把
-    `ensure_server()` 刚认领的 8083 孤儿杀掉 —— 之后 /health 仍报 ready，但所有转写
-    backend_unavailable，要等 5 分钟空闲回收 + 重拉才自愈。等了之后，宿主与字幕服务
-    对"这个进程是谁的"判定才一致。
-    """
-    if wait_start_sec > 0:
-        deadline = time.time() + wait_start_sec
-        while time.time() < deadline:
-            with RT.lock:
-                starting = RT.sub_starting
-            if not starting:
-                break                   # 启动已落定（成功或失败），可以判断了
-            time.sleep(0.25)
-    if sub_port_open():
-        return 0                     # 字幕服务在，audiocpp 是它在用的，别动
-    n = 0
-    for pid in _port_owner_pids(_audiocpp_port()):
-        if _proc_name(pid) == "audiocpp_server.exe":
-            _kill_tree(pid)
-            n += 1
-    if n:
-        RT.add_log(f"已清理残留的 audiocpp 后端（{n} 个进程，约 3 GB 内存）", "warn")
-    return n
-
-
-def sub_stop() -> dict:
-    with RT.lock:
-        proc = RT.sub_proc
-        RT.sub_proc = None
-        RT.sub_ready = False
-        RT.sub_gen += 1          # 启动中的 worker 看到代数变了会自行撤下
-        starting = RT.sub_starting
-    if proc is None and starting:
-        RT.add_log("字幕服务正在启动，已请求取消本次启动", "info")
-    stopped = False
-    if proc and proc.poll() is None:
-        _kill_tree(proc.pid)          # /T：连它拉起的 audiocpp 子进程一起带走
-        stopped = True
-        RT.add_log("字幕服务已停止 · 模型内存已释放", "warn")
-    # 兜底：子树没被带走时（父子关系断裂、进程被重新挂到别处），按端口收拾。
-    # audiocpp 带着约 3 GB 内存，不还回来就等于"常驻"，只是晚一点发生。
-    reap_orphan_audiocpp()
-    return {"ok": True, "stopped": stopped}
-
-
-def _restart_sub_if_running() -> None:
-    """字幕服务在跑就重启（配置变更立即生效）；没在跑则下次按需拉起。
-
-    供下载完成钩子（R96 GPU 运行时）这类"没有 UI 帮忙点重启"的服务端路径用。
-    sub_stop 会连 audiocpp 子进程一起带走，模型内存随之释放；sub_start 复用
-    现有拉起链路（含端口占用预检），失败只记日志不抛——下载本身已经成功，
-    不能让收尾动作把整单报成失败。
-    """
-    with RT.lock:
-        alive = bool(RT.sub_proc and RT.sub_proc.poll() is None)
-    if not alive:
-        return
-    try:
-        sub_stop()
-        time.sleep(1.0)
-        sub_start()
-    except Exception as ex:
-        RT.add_log("字幕服务自动重启失败（可手动重启）：" + str(ex), "warn")
-
-
-def sub_state() -> dict:
-    with RT.lock:
-        proc = RT.sub_proc
-        starting = RT.sub_starting
-        err = RT.sub_error
-    alive = bool(proc and proc.poll() is None)
-    # 端口探测缓存 2s，避免每次轮询都建连接。
-    # R103 复核修正：探测带代次戳——旧写法在 sub_stop/sub_reclaim 刚把
-    # sub_ready=False 复位后，另一线程在飞的旧探测（杀残留前的端口态）会把
-    # True 写回去，stale ready 存活到下个 2s 周期。
-    now = time.time()
-    gen = RT.sub_gen
-    if now - RT.sub_last_probe > 2.0 or getattr(RT, "sub_probe_gen", None) != gen:
-        RT.sub_probe_gen = gen
-        RT.sub_last_probe = now
-        RT.sub_ready = sub_port_open() and gen == RT.sub_gen
-    health = sub_health() if RT.sub_ready else None
-    # 端口开着 ≠ 我们的服务在跑。区分三种情况，否则会给出一个会骗人的 ready：
-    #   · 服务是别人在跑，但能正常应答 /health → 服务确实可用，算 ready，
-    #     只把"不是本程序管的"标出来（改过设置可能需要先结束它）；
-    #   · 端口开着却连 /health 都不应答 → 是个半死进程，必须报错，
-    #     否则 sub_start 会再拉一个绑不上端口的子进程、立刻退出，白折腾一轮。
-    foreign_pid = None
-    if health and not _service_ours(health):
-        foreign_pid = health.get("pid")
-    if health and foreign_pid:
-        status = "ready"
-        if not alive:
-            err = err or f"字幕服务被残留的旧进程占用（PID {foreign_pid}），可点「结束并重启」恢复"
-    elif alive and RT.sub_ready:
-        status = "ready"
-    elif not alive and RT.sub_ready and not starting:
-        status = "error"
-        err = err or "字幕服务端口被占用且无响应，请尝试「结束并重启」"
-    elif starting or (alive and not RT.sub_ready):
-        status = "loading"
-    elif err:
-        status = "error"
-    else:
-        status = "stopped"
-    return {
-        "status": status,
-        "alive": alive,
-        "pid": proc.pid if alive else None,
-        "port": SUBTITLE_PORT,
-        "error": err,
-        # 非空表示 8756 上的服务不是本程序管的（残留进程），PC 端界面据此提示用户
-        "foreignPid": foreign_pid,
-        "health": health,
-    }
-
-
-def _pid_is_subtitle_server(pid: int) -> bool:
-    """该 PID 的命令行是否像字幕服务子进程（server_app/uvicorn）。
-
-    两套安装共存时 8756 上的"外来"服务可能是**另一套安装的宿主进程**
-    （Rust 版宿主自答 8756，pid 即宿主本身）——杀它等于杀掉对方整个程序。
-    查询失败按"不是字幕服务"处理（宁可少杀）。"""
-    try:
-        out = subprocess.run(
-            ["powershell", "-NoProfile", "-Command",
-             f"(Get-CimInstance Win32_Process -Filter 'ProcessId={int(pid)}').CommandLine"],
-            capture_output=True, text=True, timeout=10,
-        )
-        line = (out.stdout or "").lower()
-        return ("server_app" in line or "uvicorn" in line
-                or "vendor\\subtitle" in line or "vendor/subtitle" in line)
-    except Exception:
-        return False
-
-
-def sub_reclaim() -> dict:
-    """结束 8756 上不属于本程序的服务，然后重新拉起自己那份。
-
-    为什么需要：宿主被强杀（任务管理器 / 崩溃）时字幕服务子进程会活下来，
-    下次启动端口就被它占着——而它加载的是**当时**的 config，之后改过的设置
-    （换模型、换翻译后端）一律不生效，界面上却显示"就绪"。
-    唯一干净的做法是把它结束掉，再起一份按当前配置加载的。
-    """
-    f = foreign_service()
-    if not f:
-        return {"ok": True, "nothing": True}
-    pid = int(f["pid"])
-    # 两套安装共存保护：确认是字幕服务子进程才允许结束。Rust 版宿主会把
-    # 自己的 pid 写进 /health——直接 _kill_tree 会把对方宿主整棵树杀掉
-    # （窗口/DLNA/设备会话全灭）。
-    if not _pid_is_subtitle_server(pid):
-        RT.add_log(
-            f"8756 上的外来进程（PID {pid}）不是字幕服务子进程，拒绝结束（可能是另一套 FunScriptCast 在跑）",
-            "warn",
-        )
-        return {"ok": False,
-                "error": f"8756 上的进程（PID {pid}）不是字幕服务，可能是另一套 FunScriptCast 在跑；为避免误杀未处理"}
-    try:
-        # 必须走 _kill_tree（带 /T）：残留服务下面还挂着 audiocpp 孙进程，
-        # 裸 taskkill /F 杀完 python 后 audiocpp 带着 ~3 GB 内存继续常驻，
-        # 而 reap_orphan_audiocpp 只在宿主启动时跑一次，之后无人清理。
-        _kill_tree(pid)
-    except Exception as e:
-        return {"ok": False, "error": f"结束 PID {pid} 失败：{type(e).__name__}: {e}"}
-    RT.add_log(f"已结束残留的字幕服务（PID {pid}）", "warn")
-    time.sleep(1.2)
-    with RT.lock:
-        RT.sub_ready = False
-        RT.sub_last_probe = 0.0
-    return {"ok": True, "killed": pid, "restart": sub_start()}
-
-
-def _host_code_sig() -> str:
-    """宿主自身身份签名（与字幕服务 /health 里的 code_sig 同一用途）。
-
-    为什么需要这个：头显其实同时依赖**两个面**——8756 的识别/翻译管线，以及 8791
-    的宿主面（字幕请求转发、请求拉起服务）。而字幕服务的 code_sig 只覆盖
-    `vendor/subtitle/*.py`，宿主侧改了（白名单路由、转发规则…）
-    它完全看不出来。头显仓库的审查明确提出"无法回溯哪个 APK 配哪个服务端版本"，
-    这里把两半都做成头显能读到、能记录的标识。
-
-    ⚠️ 打包版（PyInstaller onefile）里 `__file__` 指向包内路径、磁盘上并不存在，
-    读源码必然失败——实测第一次重编后本字段恒为空（"字段在但永远空"比没有更糟，
-    看起来像能用）。所以读不到源码时退化为对 **exe 本身** 取哈希：宿主是编译进
-    exe 的，exe 哈希才是它真正的构建标识。
-    """
-    for cand in (Path(__file__), Path(sys.executable)):
-        try:
-            data = cand.read_bytes()
-            if data:
-                return hashlib.sha256(data).hexdigest()[:12]
-        except Exception:
-            continue
-    return ""
-
-
-def _configured_translate_backend() -> str:
-    """config.json 里**配置**的翻译后端（服务没跑、/health 拿不到时用它）。
-
-    头显正是在"等 PC 就绪"阶段轮询 headset_status，此时服务通常还没起来、
-    `/health` 是空的。若此时一律按"本地"给建议，配置成云端的用户会拿到
-    3 秒档的建议——那正是要防的那个结构性追不上的坑。
-    """
-    try:
-        cfg = json.loads(subtitle_cfg_path().read_text(encoding="utf-8"))
-        return str((cfg.get("translate") or {}).get("backend") or "")
-    except Exception:
-        return ""
-
-
-_HOST_CODE_SIG = _host_code_sig()
-
-
-# 对外文本里的本机绝对路径（评审 F19）：8791 绑 0.0.0.0，任何"回给头显"的字段都等于
-# 回给整个局域网。项目自己对**错误类别**早有脱敏标准（audiocpp_backend._error_kind 专门
-# 把绝对路径摘掉，本文件也写着"只回标识类字段、不含路径"），漏的是 error / asr 两个字段
-# 直接透传——实测 sub_error 里就出现过
-#   File "D:\FunScriptCast-Nexus\vendor\subtitle\run_server.py", line 22
-# 这种完整安装路径（R52 那次"启动字幕服务失败"就是这么漏出去的）。
-_ABS_PATH_RE = re.compile(
-    r"[A-Za-z]:\\[^\s'\"<>|]+"          # Windows 盘符路径
-    r"|\\\\[^\s'\"<>|]+"                # UNC
-    r"|/(?:home|Users|mnt|opt|srv|var)/[^\s'\"<>|]+"   # 常见 POSIX 用户路径
-)
-
-
-def scrub_paths(text) -> str:
-    """把对外文本里的本机绝对路径替换成 <路径>；非字符串原样返回。"""
-    if not isinstance(text, str) or not text:
-        return text
-    return _ABS_PATH_RE.sub("<路径>", text)
-
-
-def _configured_recommended_chunk() -> int:
-    """config.asr.recommended_chunk_sec（本地后端的分块档位建议，默认 3）。
-
-    R101 实验：2s 块在 1.7B 组合上延迟 p50 1.38→1.13s、p90 2.20→1.83s，召回/精度
-    不降——档位从写死改成配置驱动，生产按实测结果调。范围钳 [1,25]。
-    """
-    try:
-        cfg = json.loads(subtitle_cfg_path().read_text(encoding="utf-8"))
-        v = int(float((cfg.get("asr") or {}).get("recommended_chunk_sec") or 3))
-        return max(1, min(25, v))
-    except Exception:
-        return 3
-
-
-def headset_status() -> dict:
-    """头显轮询用：模型起来没有。
-
-    刻意只回最小字段——这个接口是暴露在局域网上的，`/api/state` 里有本机路径、
-    日志、设备序列号之类的东西，不适合给头显（也就等于给整个局域网）。
-    这里新增的都是**标识类**字段（哈希/后端名/档位建议），不含路径与密钥。
-    """
-    st = sub_state()
-    h = st.get("health") or {}
-    status = st.get("status")
-    backend = str((h or {}).get("translate_backend") or "")
-    if not backend:
-        # 服务没在跑时 /health 拿不到后端 —— 头显正是在"等就绪"阶段轮询这里，
-        # 此时必须回落到**配置**里的后端，否则配云端的用户会拿到 3 秒档的建议
-        # （正是要防的那个"结构性追不上"的坑）。
-        backend = _configured_translate_backend()
-    # 档位建议：云端单块 6.6–15s，而头显 3s 档的过期阈值只有 6s（STREAM_MAX_LAG_MS）
-    # ⇒ 3 秒块在云端**结构性**追不上，每块出队即被判过期丢弃（R40 实测）。本地
-    # 7B 单块 1.0–1.9s，3 秒档没问题。把建议由 PC 明确给出，头显据此切「分块 25s」，
-    # 不必靠人去记"切云端要手动改档位"这条隐规则。
-    cloud = backend in ("openai", "cloud")
-    # R104 热启动：本地翻译时放行还需翻译预热完成（/health 的 mt_warm）——
-    # 此前只看 asr_ready，手机在 llama 冷加载途中就恢复播放，首句撞上冷启动。
-    mt_ok = (backend != "local") or bool(h.get("mt_warm"))
-    return {
-        "ok": True,
-        # 模型没下载时服务虽在但识别不可用：不能给头显报 ready（否则它白推音频）
-        "ready": status == "ready" and h.get("asr_ready") is not False and mt_ok,
-        "status": status,
-        # 脱敏（评审 F19）：error 是 sub_error 原文（异常全文/子进程输出，含绝对路径）
-        "error": scrub_paths(st.get("error")),
-        "asr": scrub_paths(h.get("asr_model")),
-        "translate": scrub_paths(h.get("translate")),
-        "version": app_version()["name"],
-        "dev_copy": app_version().get("dev_copy"),
-        # ↓ 版本可追溯 + 档位联动（头显侧据此记录"哪个 APK 配哪个服务端版本"）
-        "translate_backend": backend or None,
-        "recommended_chunk_sec": 25 if cloud else _configured_recommended_chunk(),
-        "code_sig": (h or {}).get("code_sig"),
-        "host_sig": _HOST_CODE_SIG,
-    }
-
-
-# ================================================================ 模型下载
-# 应用自带：adb（tools/adb）与 llama-server 运行时（vendor/llama，构建机 fetch_llama）。
-# 模型不随包（单个 1.2~4GB）：全新安装后在界面一键下载（走 hf-mirror 镜像），
-# 或手动放置——翻译模型放进 models/<目录>/ 后刷新界面即出现在下拉里。
-#
-# whisper 的落盘位置是 HF 缓存标准结构（refs/main -> snapshots/<commit>/），
-# faster-whisper 的 local_files_only 能直接认领，与"用户用别的方式下载"等价。
-_HF_MIRROR = "https://hf-mirror.com"
-def _hf_hub_dir() -> Path:
-    """HF 缓存根：尊重 HF_HUB_CACHE / HF_HOME，再退 huggingface_hub 常量，
-    最后退默认值——与服务端 faster-whisper 的解析保持同源，避免下载/读取错位。"""
-    env = os.environ.get("HF_HUB_CACHE") or (
-        os.environ.get("HF_HOME") and os.path.join(os.environ["HF_HOME"], "hub"))
-    if env:
-        return Path(env)
-    try:
-        from huggingface_hub.constants import HF_HUB_CACHE
-        return Path(HF_HUB_CACHE)
-    except Exception:
-        return Path.home() / ".cache" / "huggingface" / "hub"
-
-MODELS_CATALOG = [
-    {
-        # AI 实时识别模块本体（代码 + 16.9MB checkpoint）。安装包已经带了这份，
-        # 这条目用于**单独更新/补装**：用户在安装版里发现识别模块缺失或想升级到
-        # 新版本时，不必重装整个程序。zip 由 build\pack_vision.ps1 产出。
-        # check_file 用 run_server.py：只校验模块本体在，权重缺失会在服务里报
-        # 明确错误（fetch_vision 单独拉），不会误判成"没装"。
-        "id": "vision-module",
-        "role": "vision-module",
-        "label": "AI 实时识别模块（边播边推理）",
-        "kind": "zip",
-        "check_file": "run_server.py",
-        "dest_dir": APP_DIR / "vendor" / "vision",
-        "size_gb": 0.02,
-        "files": [
-            {"rel": "vision-module.zip",
-             "url": "https://github.com/wanfneg/FunScriptCast-Nexus/releases/download/runtime-assets/vision-module.zip"},
-        ],
-    },
-    {
-        # R69 打通全新安装链路时恢复（重建 catalog 时曾被误删——D 盘机器上
-        # vendor/llama 恰好已存在，把缺条目遮住了）。仓库私有 → 自挂 release
-        # 资产必须放在公开的发行仓库；zip 内容 = llama.cpp 官方两 zip 解压合并。
-        "id": "llama-runtime",
-        "role": "translate-runtime",
-        "label": "本地翻译运行时（llama.cpp · CUDA）",
-        "kind": "zip",
-        "dest_dir": APP_DIR / "vendor" / "llama",
-        "size_gb": 0.8,
-        "files": [
-            # R119.1：固定资源页（tag=runtime-assets，标记 Pre-release 所以不占 Releases 的
-            # Latest 位）。之前用 releases/latest/download/* ⇒ 每次发版必须把大包重传到新
-            # release（约 1.8GB/次）；固定后发版只传安装包 exe。
-            {"rel": "llama-runtime-windows.zip",
-             "url": "https://github.com/wanfneg/FunScriptCast-Nexus/releases/download/runtime-assets/llama-runtime-windows.zip"},
-        ],
-    },
-    {
-        # R96：audio.cpp CUDA 运行时（ASR GPU 加速，实测 RTF 0.80→0.049 ≈ 16 倍）。
-        # 不随包（2GB 级），界面按需下载；zip 只含 gpu\（与内置 cpu\ 共存于
-        # vendor\audiocpp），解压后 _model_dl_worker 自动把 asr.audiocpp.backend
-        # 切到 cuda 并重启字幕服务。gpu\ 缺失时 audiocpp 后端回退 cpu（见
-        # audiocpp_backend.py），所以这条目装没装都不破坏 CPU 路径。
-        "id": "audiocpp-cuda",
-        "role": "asr-runtime",
-        "label": "识别运行时 · CUDA（需 NVIDIA 显卡）",
-        "kind": "zip",
-        "check_file": "gpu/audiocpp_server.exe",
-        "dest_dir": APP_DIR / "vendor" / "audiocpp",
-        "size_gb": 1.1,
-        "files": [
-            # R119.1：同 llama-runtime——固定资源页，发版不再搬家大包。
-            {"rel": "audiocpp-runtime-windows-cuda.zip",
-             "url": "https://github.com/wanfneg/FunScriptCast-Nexus/releases/download/runtime-assets/audiocpp-runtime-windows-cuda.zip"},
-        ],
-    },
-    {
-        "id": "qwen3-asr-0.6b",
-        "role": "asr",
-        "label": "识别模型 · Qwen3-ASR-0.6B（显存约 1.3GB）",
-        "dest_dir": MODELS_DIR / "Qwen3-ASR-0.6B",
-        "size_gb": 1.8,
-        "files": [
-            {"rel": "config.json",
-             "url": "https://modelscope.cn/models/Qwen/Qwen3-ASR-0.6B/resolve/master/config.json"},
-            {"rel": "generation_config.json",
-             "url": "https://modelscope.cn/models/Qwen/Qwen3-ASR-0.6B/resolve/master/generation_config.json"},
-            {"rel": "merges.txt",
-             "url": "https://modelscope.cn/models/Qwen/Qwen3-ASR-0.6B/resolve/master/merges.txt"},
-            {"rel": "model.safetensors",
-             "url": "https://modelscope.cn/models/Qwen/Qwen3-ASR-0.6B/resolve/master/model.safetensors"},
-            {"rel": "preprocessor_config.json",
-             "url": "https://modelscope.cn/models/Qwen/Qwen3-ASR-0.6B/resolve/master/preprocessor_config.json"},
-            {"rel": "tokenizer_config.json",
-             "url": "https://modelscope.cn/models/Qwen/Qwen3-ASR-0.6B/resolve/master/tokenizer_config.json"},
-            {"rel": "vocab.json",
-             "url": "https://modelscope.cn/models/Qwen/Qwen3-ASR-0.6B/resolve/master/vocab.json"},
-        ],
-    },
-    {
-        "id": "qwen3-asr-1.7b",
-        "role": "asr",
-        "label": "识别模型 · Qwen3-ASR-1.7B（显存约 3.6GB，转录质量更高）",
-        "dest_dir": MODELS_DIR / "Qwen3-ASR-1.7B",
-        "size_gb": 4.4,
-        # 官方仓为两片分权重，下载完成后自动合并为单文件 model.safetensors
-        # （audio.cpp 的 qwen3_asr 只认单文件，见 _merge_safetensor_shards）
-        "merge_shards": True,
-        "files": [
-            {"rel": "config.json",
-             "url": "https://modelscope.cn/models/Qwen/Qwen3-ASR-1.7B/resolve/master/config.json"},
-            {"rel": "generation_config.json",
-             "url": "https://modelscope.cn/models/Qwen/Qwen3-ASR-1.7B/resolve/master/generation_config.json"},
-            {"rel": "merges.txt",
-             "url": "https://modelscope.cn/models/Qwen/Qwen3-ASR-1.7B/resolve/master/merges.txt"},
-            {"rel": "model-00001-of-00002.safetensors",
-             "url": "https://modelscope.cn/models/Qwen/Qwen3-ASR-1.7B/resolve/master/model-00001-of-00002.safetensors"},
-            {"rel": "model-00002-of-00002.safetensors",
-             "url": "https://modelscope.cn/models/Qwen/Qwen3-ASR-1.7B/resolve/master/model-00002-of-00002.safetensors"},
-            {"rel": "model.safetensors.index.json",
-             "url": "https://modelscope.cn/models/Qwen/Qwen3-ASR-1.7B/resolve/master/model.safetensors.index.json"},
-            {"rel": "preprocessor_config.json",
-             "url": "https://modelscope.cn/models/Qwen/Qwen3-ASR-1.7B/resolve/master/preprocessor_config.json"},
-            {"rel": "tokenizer_config.json",
-             "url": "https://modelscope.cn/models/Qwen/Qwen3-ASR-1.7B/resolve/master/tokenizer_config.json"},
-            {"rel": "vocab.json",
-             "url": "https://modelscope.cn/models/Qwen/Qwen3-ASR-1.7B/resolve/master/vocab.json"},
-        ],
-    },
-    {
-        "id": "sakura-7b",
-        "role": "translate",
-        "label": "翻译模型 · Sakura-7B（日语，显存约 4.4GB，翻译质量更好）",
-        "dest_dir": MODELS_DIR / "Sakura-7B-Qwen2.5-v1.0",
-        "size_gb": 4.0,
-        "files": [
-            {"rel": "sakura-7b-qwen2.5-v1.0-iq4xs.gguf",
-             "url": _HF_MIRROR + "/SakuraLLM/Sakura-7B-Qwen2.5-v1.0-GGUF/resolve/main/sakura-7b-qwen2.5-v1.0-iq4xs.gguf"},
-        ],
-    },
-    {
-        "id": "sakura-1.5b",
-        "role": "translate",
-        "label": "翻译模型 · Sakura-1.5B（日语，显存约 1.4GB，低显存推荐）",
-        "dest_dir": MODELS_DIR / "Sakura-1.5B-Qwen2.5-v1.0",
-        "size_gb": 1.2,
-        # 量化文件在第三方镜像仓（官方 GGUF 仓只有 fp16）；远端文件名为大写 Q5KS，
-        # 已实测 206 且字节数与本地既有文件完全一致
-        "files": [
-            {"rel": "sakura-1.5b-qwen2.5-v1.0-q5ks.gguf",
-             "url": _HF_MIRROR + "/shing3232/Sakura-1.5B-Qwen2.5-v1.0-GGUF-IMX/resolve/main/sakura-1.5b-qwen2.5-v1.0-Q5KS.gguf"},
-        ],
-    },
-    {
-        "id": "hymt2-7b",
-        "role": "translate",
-        "label": "翻译模型 · Hy-MT2-7B（英语，显存约 4.7GB，翻译质量更好）",
-        "dest_dir": MODELS_DIR / "Hy-MT2-7B",
-        "size_gb": 4.3,
-        "files": [
-            {"rel": "Hy-MT2-7B-Q4_K_M.gguf",
-             "url": "https://modelscope.cn/models/Tencent-Hunyuan/Hy-MT2-7B-GGUF/resolve/master/Hy-MT2-7B-Q4_K_M.gguf"},
-        ],
-    },
-    {
-        "id": "hymt2-1.8b",
-        "role": "translate",
-        "label": "翻译模型 · Hy-MT2-1.8B（英语，显存约 1.2GB，低显存推荐）",
-        "dest_dir": MODELS_DIR / "Hy-MT2-1.8B",
-        "size_gb": 1.1,
-        "files": [
-            {"rel": "Hy-MT2-1.8B-Q4_K_M.gguf",
-             "url": "https://modelscope.cn/models/Tencent-Hunyuan/Hy-MT2-1.8B-GGUF/resolve/master/Hy-MT2-1.8B-Q4_K_M.gguf"},
-        ],
-    },
-]
-_MODEL_DL: dict = {}
-_DL_LOCK = threading.Lock()
-# 直连 hf-mirror（绕过系统代理：代理软件没开时 urllib 读注册表代理会 TLS 失败，
-# 与 fetch_llama / fetch_adb 的 NO_PROXY 教训同源）
+# ================================================================ 下载助手（更新安装包复用）
 # 两条下载通道：直连 / 跟随系统代理（注册表，Clash 等）。
-# 教训合并：hf-mirror 在"系统配了代理但代理软件没开"时直连才通（走代理反而 TLS 失败）；
-# GitHub 则相反——本网络直连会被重置、走代理才通。所以按目标自动选通道并互相兜底。
+# GitHub 直连会被重置、走代理才通；按目标自动选通道并互相兜底。
 _DL_OPENER_DIRECT = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 _DL_OPENER_SYSTEM = urllib.request.build_opener()
 
@@ -1739,17 +675,16 @@ def _download_once(opener, url: str, dest: Path, prog=None) -> None:
         if done == 0:
             raise RuntimeError("服务器没有返回数据：" + url)
         # **半截包不得扶正**（评审 F06）：旧实现无条件 os.replace，于是读循环因连接中断
-        # 提前 break 时，一个 done<total 的残缺文件被当成完整文件落到正式名字上；再叠上
-        # 下面"已存在就跳过"的判据，一次断流 = 永久损坏的模型，界面还显示「已安装」。
-        # 这里只留 .part：下次（含换通道）能续传，且 .part 不会被当成正式文件使用。
+        # 提前 break 时，一个 done<total 的残缺文件被当成完整文件落到正式名字上，
+        # 更新安装时就会拿残包去安装。这里只留 .part：下次（含换通道）能续传。
         if total and done < total:
             raise RuntimeError(
                 f"下载不完整（{done}/{total} 字节，连接提前中断）：{url}")
         if not cl:
             # R125 修复（全项目审查中危·zip 死循环的前半环）：全程无 Content-Length
             # ⇒ 无法证明完整性，半截包不得扶正（旧代码 total=0 短路检查后无条件
-            # os.replace）。catalog 的下载源（GitHub releases 固定资产）都带长度头，
-            # 不带即视为不可靠源。
+            # os.replace）。更新源（GitHub releases 资产）都带长度头，不带即视为
+            # 不可靠源。
             part.unlink(missing_ok=True)
             raise RuntimeError("服务器未提供 Content-Length，无法验证完整性，已丢弃下载：" + url)
         os.replace(part, dest)
@@ -1757,35 +692,9 @@ def _download_once(opener, url: str, dest: Path, prog=None) -> None:
     raise RuntimeError("下载重试仍失败：" + url)
 
 
-def _remote_size(url: str, timeout: int = 20) -> int:
-    """HEAD 取远端 Content-Length（拿不到返回 0 = 无法判断）。
-
-    用来复核**已存在**的本地文件是否完整（评审 F06）：旧判据只看 `size > 0` 就跳过，
-    于是一次断流留下的半截 model.safetensors 永远显示「已安装」、永远不重下。
-    通道顺序与 _download_to_file 一致（GitHub 走代理优先），拿不到长度就返回 0，
-    调用方按旧行为放行——不因为拿不到长度就把用户的文件删掉重下。
-    """
-    import urllib.parse
-    host = (urllib.parse.urlparse(url).hostname or "").lower()
-    github = host == "github.com" or host.endswith(".github.com")
-    openers = ([_DL_OPENER_SYSTEM, _DL_OPENER_DIRECT] if github
-               else [_DL_OPENER_DIRECT, _DL_OPENER_SYSTEM])
-    for opener in openers:
-        try:
-            req = urllib.request.Request(url, method="HEAD",
-                                         headers={"User-Agent": "FunScriptCast-Nexus"})
-            with opener.open(req, timeout=timeout) as r:
-                cl = int(r.headers.get("Content-Length") or 0)
-            if cl > 0:
-                return cl
-        except Exception:
-            continue
-    return 0
-
-
 def _download_to_file(url: str, dest: Path, prog=None) -> None:
     """双通道下载：GitHub 类目标走系统代理优先（直连常被重置），
-    hf-mirror 等镜像类目标直连优先（系统代理没开会 TLS 失败）。
+    其余目标直连优先（系统代理没开时会 TLS 失败）。
     两条通道都以 .part 断点续传为基础，切换通道不丢已下载进度。"""
     dest.parent.mkdir(parents=True, exist_ok=True)
     import urllib.parse
@@ -1800,311 +709,9 @@ def _download_to_file(url: str, dest: Path, prog=None) -> None:
             return
         except Exception as e:
             last_err = e
-            print("[models] 下载通道（%s）失败：%s: %s → 切换下一通道（已下载进度保留）"
+            print("[update] 下载通道（%s）失败：%s: %s → 切换下一通道（已下载进度保留）"
                   % (label, type(e).__name__, e), flush=True)
     raise last_err
-
-
-def _model_installed(e: dict) -> bool:
-    if e.get("kind") == "zip":               # 运行时压缩包：看关键可执行文件
-        return (e["dest_dir"] / e.get("check_file", "llama-server.exe")).is_file()
-    if e.get("repo_dirname"):                # whisper：HF 缓存结构
-        repo = _hf_hub_dir() / e["repo_dirname"]
-        ref = repo / "refs" / "main"
-        try:
-            commit = ref.read_text(encoding="utf-8").strip()
-        except Exception:
-            commit = e["commit"]
-        snap = repo / "snapshots" / commit
-        return all((snap / f["rel"]).is_file() for f in e["files"])
-    if e.get("merge_shards"):
-        # 分权重条目：下载完会把分片+index 合并成单文件 model.safetensors 并删掉
-        # 分片（见 _merge_safetensor_shards，audio.cpp 只认单文件）——按原清单逐个
-        # 核对会永远 False，重启后 UI 翻回"未下载"。已安装 = 单文件在 + 其余
-        # 非分片文件都在。
-        if not (e["dest_dir"] / "model.safetensors").is_file():
-            return False
-        return all((e["dest_dir"] / f["rel"]).is_file()
-                   for f in e["files"]
-                   if not f["rel"].startswith("model-")
-                   and f["rel"] != "model.safetensors.index.json")
-    return all((e["dest_dir"] / f["rel"]).is_file() for f in e["files"])
-
-
-def _model_dl_worker(e: dict) -> None:
-    import tempfile
-    id_ = e["id"]
-    try:
-        if e.get("kind") == "zip":
-            # 运行时形态：下载一个或多个 zip（进度按文件数折算，留 5% 给解压）→
-            # 全部解压合并到目标目录 → 校验关键文件
-            import zipfile
-            n = max(1, len(e["files"]))
-            # 暂存放**安装目录**（<安装目录>\models\_download），不放 %TEMP%：一个 627MB 的
-            # llama 运行时包、几个 GB 的模型包都要先在这儿占位，落系统盘会让 C 盘紧的机器
-            # 直接下载失败；放目标盘还与解压目标同卷。规则见 user_paths.download_dir()。
-            tmpdir = _download_dir()
-            zpaths = []
-            for i, f in enumerate(e["files"]):
-                tmp = tmpdir / (id_ + "--" + f["rel"])
-                # R103 复核修正：已存在的完整包直接复用（跳过下载）——旧写法先
-                # append 再无条件重下，GB 级 zip 重试时整包重下 + extractall 两次。
-                # R125 修复（全项目审查中危）：复用前必须试开校验——旧判据只有
-                # size>0，内容级损坏/磁盘写坏/误放同名文件的坏包会被反复复用，
-                # 而解压抛 BadZipFile 后旧代码不删包 ⇒ 重试永远复用同一坏包，
-                # 永久卡在 error（注释声称的"zip 校验兜底重走"实际不成立）。
-                if tmp.is_file() and tmp.stat().st_size > 0:
-                    try:
-                        with zipfile.ZipFile(tmp) as _z:
-                            bad = _z.testzip()
-                        if bad is None:
-                            zpaths.append(tmp)
-                            continue
-                        log.warning("缓存 zip 损坏（首坏项 %s），删除重下：%s", bad, tmp)
-                    except Exception as _ze:
-                        log.warning("缓存 zip 无法打开（%s），删除重下：%s", _ze, tmp)
-                    tmp.unlink(missing_ok=True)
-
-                def prog(done, total, _i=i):
-                    frac = (_i + (done / total if total else 0.0)) / n
-                    with _DL_LOCK:
-                        st = _MODEL_DL[id_]
-                        st["pct"] = round(frac * 95)
-                        st["bytes"] = done
-                        st["total"] = total
-                _download_to_file(f["url"], tmp, prog)
-                zpaths.append(tmp)
-            with _DL_LOCK:
-                _MODEL_DL[id_]["pct"] = 97
-            e["dest_dir"].mkdir(parents=True, exist_ok=True)
-            for zp in zpaths:
-                with zipfile.ZipFile(zp) as z:
-                    z.extractall(e["dest_dir"])
-            for zp in zpaths:
-                zp.unlink(missing_ok=True)
-            check = e.get("check_file", "llama-server.exe")
-            if not (e["dest_dir"] / check).is_file():
-                raise RuntimeError("解压后缺少 " + check + "（安装包内容不符）")
-            with _DL_LOCK:
-                _MODEL_DL[id_].update(state="done", pct=100)
-            RT.add_log("模型下载完成：" + e["label"], "ok")
-            if e.get("role") == "asr-runtime":
-                # R97：GPU 运行时到手即启用。backend 已在 audiocpp_backend 硬编
-                # cuda（不再是配置项），这里只需把在跑的服务重启加载它；
-                # 没在跑则下次播放按需拉起，自然用上。
-                try:
-                    RT.add_log("GPU 识别运行时已就绪，重启字幕服务加载", "ok")
-                    _restart_sub_if_running()
-                except Exception as ex:
-                    print("[models] 重启字幕服务失败（忽略）：", ex, flush=True)
-            return
-        if e.get("repo_dirname"):
-            # 修复历史损坏：此前版本给 refs/main 写过带换行的值，faster-whisper
-            # 读 refs 不 strip → 解析出带换行的 snapshot 目录名 → 永远找不到模型
-            ref = _hf_hub_dir() / e["repo_dirname"] / "refs" / "main"
-            if ref.exists():
-                txt = ref.read_text(encoding="utf-8").strip()
-                if txt and txt != ref.read_text(encoding="utf-8"):
-                    ref.write_text(txt, encoding="utf-8")
-            base = _hf_hub_dir() / e["repo_dirname"] / "snapshots" / e["commit"]
-        else:
-            base = Path(e["dest_dir"])
-        n = max(1, len(e["files"]))
-        for i, f in enumerate(e["files"]):
-            dest = base / f["rel"]
-            if dest.is_file() and dest.stat().st_size > 0:
-                # 复核大小（评审 F06）：只查 size>0 会让断流留下的半截文件永远"已安装"。
-                # 拿不到远端长度（分块/不支持 HEAD）就按旧行为放行，绝不因为无法判断而
-                # 删掉用户下好的文件。
-                want = _remote_size(f["url"])
-                if want and dest.stat().st_size != want:
-                    print("[models] %s 大小不符（本地 %d / 远端 %d）→ 删除重下"
-                          % (f["rel"], dest.stat().st_size, want), flush=True)
-                    RT.add_log("检测到不完整文件，重新下载：" + f["rel"], "warn")
-                    try:
-                        dest.unlink()
-                    except OSError:
-                        pass
-                else:
-                    continue                 # 重试/断点：已完成的文件跳过
-
-            def prog(done, total, _i=i):
-                frac = (_i + (done / total if total else 0.0)) / n
-                with _DL_LOCK:
-                    st = _MODEL_DL[id_]
-                    st["pct"] = round(frac * 100)
-                    st["bytes"] = done
-                    st["total"] = total
-
-            _download_to_file(f["url"], dest, prog)
-        if e.get("merge_shards"):
-            # 分片权重合并（R66：Qwen3-ASR-1.7B 官方仓只发分片，audio.cpp 只认单文件）
-            try:
-                RT.add_log("分片权重合并中：" + e["label"])
-                _merge_safetensor_shards(Path(e["dest_dir"]))
-            except Exception as mex:
-                raise RuntimeError("分片合并失败: " + str(mex)) from mex
-        if e.get("repo_dirname"):
-            ref = _hf_hub_dir() / e["repo_dirname"] / "refs" / "main"
-            ref.parent.mkdir(parents=True, exist_ok=True)
-            ref.write_text(e["commit"], encoding="utf-8")
-        with _DL_LOCK:
-            _MODEL_DL[id_].update(state="done", pct=100)
-        RT.add_log("模型下载完成：" + e["label"], "ok")
-        # 翻译模型下载完成 → 若 config 当前指向的模型文件不存在，自动切到刚下载的
-        # （闭环缺口：用户下了 1.5B 轻量版，config 仍指向 7B，翻译依旧"找不到文件"）
-        if e.get("role") == "translate":
-            try:
-                cfg = json.loads(subtitle_cfg_path().read_text(encoding="utf-8"))
-                cur = str(((cfg.get("translate") or {}).get("local") or {}).get("model") or "")
-                cur_path = Path(cur)
-                if cur and not cur_path.is_absolute():
-                    cur_path = SUBTITLE_DIR / cur_path
-                if cur and not cur_path.is_file():
-                    new_model = Path(e["dest_dir"]) / e["files"][0]["rel"]
-                    try:
-                        new_model = Path(os.path.relpath(new_model, SUBTITLE_DIR)).as_posix()
-                    except Exception:
-                        pass
-                    save_subtitle_config({"translate": {"local": {"model": str(new_model)}}})
-                    RT.add_log("本地翻译已自动切换为刚下载的模型：" + str(new_model)
-                               + "（重启字幕服务后生效）", "ok")
-            except Exception as ex:
-                print("[models] 自动切换翻译模型失败（忽略）：", ex, flush=True)
-    except Exception as exc:
-        # R125 修复（全项目审查中危）：解压失败（坏包）时删除对应 zip 缓存——
-        # 旧代码只置 error 不删包，重试会再次复用同一坏包，永久卡在 error。
-        try:
-            for zp in (zpaths or []):
-                if zp.is_file():
-                    zp.unlink(missing_ok=True)
-        except Exception:
-            pass
-        with _DL_LOCK:
-            _MODEL_DL[id_].update(state="error", error=type(exc).__name__ + ": " + str(exc))
-        RT.add_log("模型下载失败：" + e["label"] + "（" + str(exc) + "）", "err")
-
-
-def _merge_safetensor_shards(model_dir) -> None:
-    """把 HF 分片权重合并成单文件 model.safetensors（R66）。
-
-    audio.cpp 的 qwen3_asr 只认单文件权重；ModelScope/HF 官方仓对 1.7B 只发
-    分片。纯字节拼接（safetensors 格式 = 8 字节头长 + JSON 头 + 数据区），
-    不依赖 torch/safetensors 库。合并后删除分片与索引。
-
-    R68 重写为**流式两遍**：第一遍只读各分片的头（KB 级）算输出偏移，第二遍
-    按张量逐块从分片拷进输出——旧实现把全部分片读进内存后再攒一份输出，峰值
-    ≈ 2× 权重（1.7B 约 8.8GB，16GB 内存的机器上与宿主/翻译模型同跑会紧张）。
-    写临时文件 + os.replace：中途被杀只会留下 .tmp，不会留半截成品冒充完整。
-    """
-    import json as _json
-    idx_path = model_dir / "model.safetensors.index.json"
-    if not idx_path.is_file():
-        return
-    idx = _json.loads(idx_path.read_text(encoding="utf-8"))
-    weight_map = idx.get("weight_map") or {}
-    if not weight_map:
-        return
-    # 第一遍：只读头。weight_map 的遍历序是任意的，直接照它拷贝会在同一个
-    # 分片上反复 seek——这里按分片分组、组内按数据偏移排序，第二遍每个分片
-    # 只开一次、基本顺序读。
-    by_shard: dict = {}
-    for tname, shard in weight_map.items():
-        by_shard.setdefault(shard, []).append(tname)
-    plan = []          # (shard, data_start, tname, s0, e0, dtype, shape)
-    for shard in sorted(by_shard):
-        with (model_dir / shard).open("rb") as fh:
-            n = int.from_bytes(fh.read(8), "little")
-            hdr = _json.loads(fh.read(n))
-        data_start = 8 + n
-        entries = []
-        for tname in by_shard[shard]:
-            meta = hdr[tname]
-            s0, e0 = meta["data_offsets"]
-            entries.append((tname, s0, e0, meta["dtype"], meta["shape"]))
-        entries.sort(key=lambda x: x[1])
-        plan.extend((shard, data_start) + e for e in entries)
-    out_hdr = {}
-    off = 0
-    for _, _, tname, s0, e0, dtype, shape in plan:
-        out_hdr[tname] = {"dtype": dtype, "shape": shape,
-                          "data_offsets": [off, off + (e0 - s0)]}
-        off += e0 - s0
-    hdr_bytes = _json.dumps(out_hdr, separators=(",", ":")).encode("utf-8")
-    hdr_bytes += b" " * ((8 - len(hdr_bytes) % 8) % 8)   # 头部按 8 字节对齐
-    out_path = model_dir / "model.safetensors"
-    tmp_path = model_dir / "model.safetensors.tmp"
-    with tmp_path.open("wb") as out:
-        out.write(len(hdr_bytes).to_bytes(8, "little"))
-        out.write(hdr_bytes)
-        # 第二遍：流式拷贝，峰值内存 = 一个 4MB 块
-        cur_shard, f = None, None
-        try:
-            for shard, data_start, tname, s0, e0, _dt, _sh in plan:
-                if shard != cur_shard:
-                    if f is not None:
-                        f.close()
-                    f = (model_dir / shard).open("rb")
-                    cur_shard = shard
-                f.seek(data_start + s0)
-                remaining = e0 - s0
-                while remaining:
-                    chunk = f.read(min(4 * 1024 * 1024, remaining))
-                    if not chunk:
-                        raise RuntimeError(
-                            f"分片 {shard} 数据提前结束（张量 {tname} 还差 {remaining} 字节）")
-                    out.write(chunk)
-                    remaining -= len(chunk)
-        finally:
-            if f is not None:
-                f.close()
-    os.replace(tmp_path, out_path)
-    for shard in sorted(by_shard):
-        fp = model_dir / shard
-        if fp.exists():
-            fp.unlink()
-    if idx_path.exists():
-        idx_path.unlink()
-
-
-def models_catalog_payload() -> dict:
-    items = []
-    for e in MODELS_CATALOG:
-        installed = _model_installed(e)
-        with _DL_LOCK:
-            st = dict(_MODEL_DL.get(e["id"]) or {})
-        if st.get("state") == "downloading":
-            state = "downloading"
-        elif st.get("state") == "done":
-            state = "done"
-        elif installed:
-            state = "installed"
-        elif st.get("state") == "error":
-            state = "error"
-        else:
-            state = "absent"
-        items.append({
-            "id": e["id"], "role": e["role"], "label": e["label"],
-            "size_gb": e["size_gb"], "installed": installed,
-            "state": state, "pct": st.get("pct", 0), "error": st.get("error", ""),
-        })
-    return {"ok": True, "items": items}
-
-
-def model_download_start(body: dict) -> dict:
-    id_ = str(body.get("id") or "")
-    e = next((x for x in MODELS_CATALOG if x["id"] == id_), None)
-    if e is None:
-        return {"ok": False, "error": "未知的模型"}
-    with _DL_LOCK:
-        st = _MODEL_DL.get(id_)
-        if st and st.get("state") == "downloading":
-            return {"ok": True, "state": "downloading"}
-        _MODEL_DL[id_] = {"state": "downloading", "pct": 0, "error": ""}
-    threading.Thread(target=_model_dl_worker, args=(e,), daemon=True,
-                     name="model-dl-" + id_).start()
-    RT.add_log("开始下载模型：" + e["label"], "info")
-    return {"ok": True, "state": "downloading"}
 
 
 # ================================================================ 指标
@@ -2185,712 +792,6 @@ def sys_info() -> dict:
 
 # ================================================================ API
 
-# ================================================================ AI 实时识别
-# 与字幕服务同构：子进程 + /health 探测 + 代数校验 + 空闲回收。
-# 差别：识别服务只在用户播放视频且需要 AI 脚本时才拉起，空闲 10 分钟自动退出释放显存。
-
-def _vision_python() -> Path:
-    """识别服务用的解释器。
-
-    **不能直接复用字幕的 SUBTITLE_VENV_PY**：安装包自带的 runtime\python.exe 只装了
-    fastapi/uvicorn/numpy（字幕 audiocpp 主路径够用），没有识别后端依赖 —— 识别服务
-    一 import 就 ModuleNotFoundError。torch 后端约 4GB，不可能塞进安装包；onnx 后端
-    只要 numpy + onnxruntime，所以识别服务有自己的一套候选顺序：
-
-      1. vision-runtime\python.exe   专用运行时（界面下载；当前一键安装仍是 torch 版）
-      2. 应用目录 .venv             开发机 / 绿色版
-      3. 上一级目录 .venv           源码仓库里的 artifacts/app（开发机）
-      4. SUBTITLE_VENV_PY          最后兜底（缺后端依赖时由服务报明确错误）
-
-    选中的来源记进 VISION_PY_SOURCE，启动日志会打出来——"识别服务起不来"时
-    第一眼看的就是它到底用了哪个解释器。
-    """
-    global VISION_PY_SOURCE
-    env = os.environ.get("NEXUS_VISION_PY")
-    if env:
-        VISION_PY_SOURCE = "环境变量 NEXUS_VISION_PY"
-        return Path(env)
-    try:
-        chosen = str((load_settings() or {}).get("vision_python") or "").strip()
-    except Exception:  # noqa: BLE001
-        chosen = ""
-    if chosen:
-        VISION_PY_SOURCE = "设置里的 vision_python"
-        return Path(chosen)
-    candidates = [
-        # venv 的解释器在 Scripts\ 下（Windows）；写成 vision-runtime\python.exe
-        # 会永远命不中，装了运行时也仍然退到字幕解释器 → 报"缺少 torch"。
-        (APP_DIR / "vision-runtime" / "Scripts" / "python.exe",
-         "识别专用运行时（vision-runtime）"),
-        (APP_DIR / "vision-runtime" / "bin" / "python",
-         "识别专用运行时（vision-runtime）"),
-        (APP_DIR / ".venv" / "Scripts" / "python.exe", "应用目录自带的 .venv"),
-        (APP_DIR / ".venv" / "bin" / "python", "应用目录自带的 .venv"),
-    ]
-    candidates += [
-        (APP_DIR.parent / ".venv" / "Scripts" / "python.exe", "上一级目录的 .venv"),
-        (APP_DIR.parent / ".venv" / "bin" / "python", "上一级目录的 .venv"),
-    ]
-    backend = _vision_backend()
-    first_any = None
-    for c, src in candidates:
-        if not c.exists():
-            continue
-        # 按后端验证依赖：老版 torch 运行时在 onnx 后端下会被跳过，继续找下一个
-        # 装了 onnxruntime 的解释器。只在拉起识别服务时探测一次，不是轮询路径。
-        if _vision_missing_deps(c, backend):
-            if first_any is None:
-                first_any = (c, src)
-            continue
-        VISION_PY_SOURCE = src
-        return c
-    if first_any is not None:
-        VISION_PY_SOURCE = first_any[1] + "（依赖不全）"
-        return first_any[0]
-    # 系统 Python：安装到 %LOCALAPPDATA% 时既没有仓库 .venv，也没有上一级 .venv。
-    # 这一步**必须验证后端依赖可用**，不能像字幕那样"找到 python 就用"——字幕主路径
-    # 只需要 fastapi/uvicorn/numpy，识别服务缺依赖直接起不来，还会在 60s 超时后
-    # 只留一句"启动即退出"。逐个试 PATH 上的解释器，挑第一个能 import 后端依赖的。
-    probe = ("import onnxruntime, numpy; print(onnxruntime.__version__)"
-             if backend == "onnx"
-             else "import torch, timm, cv2; print(torch.__version__)")
-    tag = "onnxruntime" if backend == "onnx" else "torch"
-    for exe in ("python", "python3", "py"):
-        found = shutil.which(exe)
-        if not found:
-            continue
-        try:
-            r = subprocess.run(
-                [found, "-c", probe],
-                capture_output=True, timeout=25, text=True,
-                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0,
-            )
-            if r.returncode == 0:
-                VISION_PY_SOURCE = f"PATH 上的 {exe}（已验证 {tag} {r.stdout.strip()}）"
-                return Path(found)
-        except Exception:  # noqa: BLE001
-            continue
-    VISION_PY_SOURCE = f"字幕解释器兜底（多半缺 torch）：{SUBTITLE_VENV_PY}"
-    return SUBTITLE_VENV_PY
-
-
-# 识别服务解释器来源（启动/拉起时记进日志）
-VISION_PY_SOURCE = ""
-
-
-def _vision_backend() -> str:
-    """识别后端：FSC_VISION_BACKEND 优先，其次 vendor/vision/config.json，默认 onnx。"""
-    raw = (os.environ.get("FSC_VISION_BACKEND") or "").strip().lower()
-    if not raw:
-        try:
-            cfg = json.loads((VISION_DIR / "config.json").read_text(encoding="utf-8"))
-        except Exception:  # noqa: BLE001
-            cfg = {}
-        raw = str((cfg.get("engine") or {}).get("backend") or "onnx").strip().lower()
-    return raw if raw in ("onnx", "torch") else "onnx"
-
-
-def _vision_deps(backend: str | None = None) -> tuple[str, ...]:
-    """跑对应后端所必需的三方包（启动前逐个 import 探测）。"""
-    if (backend or _vision_backend()) == "onnx":
-        # ONNX 链路只依赖 numpy + onnxruntime；编码器要求 GPU，
-        # Windows 打包用 onnxruntime-directml（模块名仍是 onnxruntime）。
-        return ("numpy", "onnxruntime")
-    return ("torch", "timm", "cv2", "einops", "transnetv2_pytorch")
-
-
-def _vision_probe_script(backend: str | None = None) -> str:
-    mods = _vision_deps(backend)
-    extra = ""
-    if (backend or _vision_backend()) == "onnx":
-        extra = (
-            "try:\n"
-            "    import onnxruntime as _ort\n"
-            "    _p = _ort.get_available_providers()\n"
-            "    if not any(x in _p for x in ('DmlExecutionProvider','CUDAExecutionProvider')):\n"
-            "        out.append('onnxruntime(GPU EP)')\n"
-            "except Exception:\n"
-            "    pass\n"
-        )
-    return (
-        "import importlib\n"
-        "out = []\n"
-        f"for m in {mods!r}:\n"
-        "    try:\n"
-        "        importlib.import_module(m)\n"
-        "    except Exception:\n"
-        "        out.append(m)\n"
-        + extra +
-        "print(','.join(out))\n"
-    )
-
-
-def _vision_missing_deps(py: Path, backend: str | None = None) -> list[str]:
-    """用目标解释器逐个 import，返回缺的包名（探测失败按"全缺"处理）。"""
-    deps = _vision_deps(backend)
-    try:
-        r = subprocess.run(
-            [str(py), "-c", _vision_probe_script(backend)], capture_output=True, text=True,
-            timeout=90,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)
-            if os.name == "nt" else 0,
-        )
-        if r.returncode != 0:
-            return list(deps)
-        return [m for m in (r.stdout or "").strip().split(",") if m]
-    except Exception:  # noqa: BLE001
-        return list(deps)
-
-
-def _vision_base() -> str:
-    return f"http://127.0.0.1:{VISION_PORT}"
-
-
-def _vision_http(path: str, payload: dict | None = None, timeout: float = 5.0) -> dict | None:
-    """极简 JSON 客户端（避免给宿主引入 requests 依赖）。"""
-    import urllib.error
-    import urllib.request
-    url = _vision_base() + path
-    try:
-        if payload is None:
-            req = urllib.request.Request(url, method="GET")
-        else:
-            data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-            req = urllib.request.Request(url, data=data, method="POST",
-                                         headers={"Content-Type": "application/json"})
-        token = _vision_auth_token()
-        if token:
-            req.add_header("X-FSC-Vision-Token", token)
-        with urllib.request.urlopen(req, timeout=timeout) as r:
-            return json.loads(r.read().decode("utf-8"))
-    except (urllib.error.URLError, TimeoutError, OSError, ValueError, json.JSONDecodeError):
-        return None
-
-
-def _vision_auth_token() -> str:
-    try:
-        cfg = json.loads((VISION_DIR / "config.json").read_text(encoding="utf-8"))
-        return str((cfg.get("server") or {}).get("auth_token") or "")
-    except Exception:  # noqa: BLE001
-        return ""
-
-
-def vision_health() -> dict | None:
-    return _vision_http("/health", timeout=1.5)
-
-
-def vision_state(state_timeout: float = 4.0) -> dict:
-    """给 UI 的聚合状态（服务未起时也要能渲染）。
-
-    state_timeout：/state 探测超时。默认 4.0s（行为与旧版一致）——预热期
-    引擎正忙时 /state 可能超过 1.5s，预热判定需要这个余量；但 UI 每秒聚合
-    轮询（/api/state、/api/vision/state）与 tick 周期自愈应传短值，
-    否则单次探测放大会拖慢整条热路径。
-    """
-    with RT.lock:
-        proc = RT.vis_proc
-        starting = RT.vis_starting
-        err = RT.vis_error
-        auto = RT.vis_auto
-        ready = RT.vis_ready
-    owned = proc is not None and proc.poll() is None
-    # 复用外部服务时 vis_proc 为空：必须探测 /health，否则 UI 永远看到 idle，
-    # 预热完成也不会自动继续播放（本会话实测踩中）。
-    # 预热期（engine_state=warming）引擎正忙，/health 与 /state 都可能超过 1.5s：
-    # 旧写法一超时就返回 running=False、engine_state="idle"，前端 aivPoll 于是把
-    # 遮罩又打开、并跳过"预热够 → 撤遮罩"的分支，表现为"预热完久久不继续"。
-    # 超时由调用方按场景选择：预热判定保持 4s，UI 轮询/自愈传 1.5s / 1.0s。
-    h = vision_health() if (owned or ready) else None
-    running = bool(h) or owned
-    st = _vision_http("/state", timeout=state_timeout) if h else None
-    return {
-        "ok": True,
-        "installed": VISION_DIR.is_dir() and (VISION_DIR / "run_server.py").is_file(),
-        "running": running,
-        "starting": starting,
-        "ready": bool(h),
-        "auto": auto,
-        "port": VISION_PORT,
-        "error": err,
-        "health": h,
-        "job": (st or {}).get("job"),
-        "engine_state": (st or {}).get("state") or "idle",
-        "n_actions": (st or {}).get("n_actions", 0),
-        "coverage_ms": (st or {}).get("coverage_ms", 0),
-        "warmup_pct": (st or {}).get("warmup_pct", 0),
-        "note": (st or {}).get("note", ""),
-        "elapsed_sec": (st or {}).get("elapsed_sec", 0),
-        "py_source": VISION_PY_SOURCE,
-        "backend": _vision_backend(),
-    }
-
-
-# ---------------- AI 识别运行时（vision-runtime）一键安装 ----------------
-# TODO(onnx)：默认后端已是 onnx，但下边的一键安装仍是 torch 版（torch/timm/cv2）。
-# 打包阶段要按后端分开：onnx → 只装 numpy + onnxruntime-directml，不再装 torch。
-#
-# 安装包不可能带 torch（4GB+），但**也绝不该每次都从零下载**：
-# 本机往往已经有一份 torch（仓库 .venv、系统 Python、其他项目环境）。
-#
-# 所以这里按代价从低到高三级：
-#   1. 复用：某个解释器已经装齐全部依赖 → 直接记进设置，零下载
-#   2. 借用：某个解释器有 torch 但缺几个轻量包 → 用 --system-site-packages
-#      建 venv 继承它的 torch，只补装缺的那几个（几十 MB，不是 2.5GB）
-#   3. 全新安装：本机完全没有 torch 才走这条，约 3-5GB
-#
-# 运行时目录 <APP_DIR>\vision-runtime\，_vision_python() 第一候选就是它。
-
-VISION_RT_DIR = APP_DIR / "vision-runtime"
-VISION_RT_PY = VISION_RT_DIR / "Scripts" / "python.exe"
-
-# 轻量依赖（几十 MB）。torch/torchvision 单独处理——它们是重的那部分。
-_VISION_RT_LIGHT = [
-    "timm", "einops", "opencv-python-headless", "transnetv2-pytorch",
-    "scipy", "scikit-learn", "numba", "safetensors", "huggingface_hub",
-]
-_VISION_TORCH_INDEX = "https://download.pytorch.org/whl/cu128"
-
-
-def _vision_rt_installed() -> bool:
-    return VISION_RT_PY.is_file()
-
-
-def _probe_interpreter(py: Path) -> dict:
-    """探测一个解释器：Python 版本 + 已装哪些依赖 + torch 是否带 CUDA。
-
-    只跑一次子进程（import 一遍），比逐个包起进程快得多。
-    """
-    code = (
-        "import json,sys\n"
-        "r={'py':sys.version.split()[0],'has':{},'torch':''}\n"
-        "for m in ('torch','torchvision','timm','cv2','einops','transnetv2_pytorch',\n"
-        "          'scipy','sklearn','numba','safetensors','huggingface_hub'):\n"
-        "    try:\n"
-        "        __import__(m); r['has'][m]=True\n"
-        "    except Exception:\n"
-        "        r['has'][m]=False\n"
-        "try:\n"
-        "    import torch\n"
-        "    r['torch']=torch.__version__\n"
-        "    r['cuda']=bool(torch.cuda.is_available())\n"
-        "except Exception:\n"
-        "    r['cuda']=False\n"
-        "print(json.dumps(r))"
-    )
-    try:
-        p = subprocess.run(
-            [str(py), "-c", code], capture_output=True, text=True, timeout=120,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0,
-        )
-        if p.returncode != 0:
-            return {}
-        import json as _json
-        return _json.loads((p.stdout or "{}").strip().splitlines()[-1])
-    except Exception:  # noqa: BLE001
-        return {}
-
-
-def _candidate_pythons() -> list[Path]:
-    """本机可能已有 torch 的解释器，按"最可能可用"排序。"""
-    out: list[Path] = []
-    seen: set[str] = set()
-
-    def add(p) -> None:
-        try:
-            pp = Path(p)
-        except Exception:  # noqa: BLE001
-            return
-        if not pp.is_file():
-            return
-        k = str(pp).lower()
-        if k in seen:
-            return
-        seen.add(k)
-        out.append(pp)
-
-    # 仓库/应用自带（最常见：开发机、绿色版）
-    for base in (APP_DIR, APP_DIR.parent):
-        for rel in ((".venv", "Scripts", "python.exe"), (".venv", "bin", "python")):
-            add(base.joinpath(*rel))
-    # PATH 上的
-    for exe in ("python", "python3"):
-        f = shutil.which(exe)
-        if f:
-            add(f)
-    # Windows 官方安装器的默认位置（py 启动器不可靠，直接扫目录）
-    for root in (Path.home() / "AppData" / "Local" / "Programs" / "Python",
-                 Path("C:/Python310"), Path("C:/Python311"), Path("C:/Python312")):
-        if not root.is_dir():
-            continue
-        if (root / "python.exe").is_file():
-            add(root / "python.exe")
-        for d in sorted(root.glob("Python3*")):
-            add(d / "python.exe")
-    return out
-
-
-def _scan_best_runtime() -> dict | None:
-    """找一个"有 torch"的解释器，返回探测结果 + 路径。优先 CUDA、依赖最全。"""
-    best = None
-    for py in _candidate_pythons():
-        info = _probe_interpreter(py)
-        if not info or not info.get("has", {}).get("torch"):
-            continue
-        has = info["has"]
-        light_ok = sum(1 for m in ("timm", "cv2", "einops", "transnetv2_pytorch")
-                       if has.get(m))
-        # 排序：CUDA 优先 → 轻量依赖更全 → Python 版本更高
-        score = (100 if info.get("cuda") else 0) + light_ok * 10
-        rec = {"path": str(py), "info": info, "score": score}
-        if best is None or rec["score"] > best["score"]:
-            best = rec
-    return best
-
-
-def vision_runtime_state() -> dict:
-    with RT.lock:
-        st = RT.vis_rt_state
-        pct = RT.vis_rt_pct
-        err = RT.vis_rt_error
-    if _vision_rt_installed() and st != "installing":
-        st = "done"
-    return {"state": st, "pct": pct, "error": err,
-            "dir": str(VISION_RT_DIR), "installed": _vision_rt_installed()}
-
-
-def _set_rt(pct: int | None = None, note: str = "", level: str = "info") -> None:
-    with RT.lock:
-        if pct is not None:
-            RT.vis_rt_pct = pct
-    if note:
-        RT.add_log("[vision-runtime] " + note, level)
-
-
-def _vision_rt_worker() -> None:
-    """三级策略：复用 → 借用 → 全新安装。全程写 RT.vis_rt_*。"""
-    try:
-        _set_rt(2, "扫描本机已有的 torch 环境…")
-
-        best = _scan_best_runtime()
-        if best:
-            has = best["info"]["has"]
-            missing_light = [m for m in ("timm", "cv2", "einops",
-                                         "transnetv2_pytorch", "scipy", "sklearn",
-                                         "numba", "safetensors", "huggingface_hub")
-                             if not has.get(m)]
-            _set_rt(6, f"发现 {best['path']}（torch {best['info'].get('torch')}"
-                       f"{', CUDA' if best['info'].get('cuda') else ', CPU'}，"
-                       f"缺 {len(missing_light)} 个轻量依赖）")
-
-            # ---- 1. 复用：什么都不缺，直接用这个解释器 ----
-            if not missing_light:
-                save_settings({"vision_python": best["path"]})
-                with RT.lock:
-                    RT.vis_rt_state = "done"
-                    RT.vis_rt_pct = 100
-                _set_rt(None, f"本机环境已完整，直接复用：{best['path']}", "ok")
-                return
-
-            # ---- 2. 借用：继承它的 torch，只补轻量包 ----
-            base = Path(best["path"])
-            _set_rt(10, "用 --system-site-packages 继承已有 torch，只补装轻量依赖")
-            if VISION_RT_DIR.exists():
-                shutil.rmtree(VISION_RT_DIR, ignore_errors=True)
-            r = subprocess.run(
-                [str(base), "-m", "venv", "--system-site-packages", str(VISION_RT_DIR)],
-                capture_output=True, text=True, timeout=600,
-                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0,
-            )
-            if r.returncode != 0 or not VISION_RT_PY.is_file():
-                raise RuntimeError("创建 venv 失败：" +
-                                   ((r.stderr or r.stdout or "").strip()[-500:]))
-            _set_rt(20, "venv 已建好（已继承 torch），补装轻量依赖")
-            _pip_install([p for p in _VISION_RT_LIGHT if p.split("[")[0] not in has
-                          or not has.get(p.split("[")[0])], 20, 95)
-        else:
-            # ---- 3. 全新安装：本机确实没有 torch ----
-            base_s = shutil.which("python") or shutil.which("python3") or ""
-            if not base_s:
-                raise RuntimeError(
-                    "本机没有找到任何 Python 3.10+，也没有可复用的 torch。"
-                    "请先安装 Python（python.org），或在设置里填写解释器路径。")
-            _set_rt(5, f"本机没有可复用的 torch，用 {base_s} 全新安装（约 3-5GB）")
-            if VISION_RT_DIR.exists():
-                shutil.rmtree(VISION_RT_DIR, ignore_errors=True)
-            r = subprocess.run(
-                [base_s, "-m", "venv", str(VISION_RT_DIR)],
-                capture_output=True, text=True, timeout=600,
-                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0,
-            )
-            if r.returncode != 0 or not VISION_RT_PY.is_file():
-                raise RuntimeError("创建 venv 失败：" +
-                                   ((r.stderr or r.stdout or "").strip()[-500:]))
-            _set_rt(10, "运行时目录已建好，安装 torch（cu128，约 2.5GB）")
-            _pip_install(["torch", "torchvision"], 10, 75,
-                         index_url=_VISION_TORCH_INDEX)
-            _set_rt(75, "torch 装好，安装视觉管线依赖")
-            _pip_install(_VISION_RT_LIGHT, 75, 96)
-
-        _set_rt(97, "校验依赖")
-        miss = _vision_missing_deps(VISION_RT_PY)
-        if miss:
-            raise RuntimeError("安装完成但缺少：" + ", ".join(miss))
-
-        # 运行时可用 → 清掉可能残留的手工指定，走自动探测（第一候选就是它）
-        save_settings({"vision_python": ""})
-        with RT.lock:
-            RT.vis_rt_state = "done"
-            RT.vis_rt_pct = 100
-        _set_rt(None, "AI 识别运行时就绪", "ok")
-    except Exception as e:  # noqa: BLE001
-        with RT.lock:
-            RT.vis_rt_state = "error"
-            RT.vis_rt_error = f"{type(e).__name__}: {e}"
-            RT.vis_rt_proc = None
-        RT.add_log(f"AI 识别运行时安装失败：{RT.vis_rt_error}", "err")
-
-
-def _pip_install(pkgs: list[str], pct0: int, pct1: int,
-                 index_url: str = "") -> None:
-    """pip install 一组包，进度按日志行推进（够 UI 显示"在动"）。"""
-    if not pkgs:
-        return
-    env = dict(os.environ)
-    # 系统代理会让 pip 的 TLS 校验失败（与 make_runtime.ps1 同类问题）
-    env["NO_PROXY"] = "*"
-    env["no_proxy"] = "*"
-    args = [str(VISION_RT_PY), "-m", "pip", "install", "--no-input",
-            "--disable-pip-version-check"]
-    if index_url:
-        args += ["--index-url", index_url]
-    args += pkgs
-    proc = subprocess.Popen(
-        args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-        text=True, encoding="utf-8", errors="replace", env=env,
-        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0,
-    )
-    with RT.lock:
-        RT.vis_rt_proc = proc
-    span = max(1, pct1 - pct0)
-    step = 0
-    for line in proc.stdout:  # type: ignore[union-attr]
-        line = (line or "").rstrip()
-        if not line:
-            continue
-        if line.startswith(("Collecting ", "Downloading ", "Installing ")):
-            step += 1
-            with RT.lock:
-                RT.vis_rt_pct = min(pct1 - 1, pct0 + step)
-        RT.add_log("[vision-runtime] " + line[:300], "info")
-    rc = proc.wait()
-    with RT.lock:
-        RT.vis_rt_proc = None
-    if rc != 0:
-        raise RuntimeError(f"pip install 失败（exit {rc}），详见日志")
-
-
-def vision_runtime_install(base_py: str = "") -> dict:
-    """启动后台安装。base_py 非空时跳过扫描，直接用它做基础解释器。"""
-    with RT.lock:
-        if RT.vis_rt_state == "installing":
-            return {"ok": True, "already": True}
-    if _vision_rt_installed() and not _vision_missing_deps(VISION_RT_PY):
-        return {"ok": True, "already": True, "installed": True}
-
-    with RT.lock:
-        RT.vis_rt_state = "installing"
-        RT.vis_rt_pct = 1
-        RT.vis_rt_error = ""
-    if base_py.strip():
-        # 用户指定了解释器：记进设置，由 _vision_python 优先使用
-        save_settings({"vision_python": base_py.strip()})
-    threading.Thread(target=_vision_rt_worker, daemon=True,
-                     name="vision-runtime").start()
-    return {"ok": True, "starting": True}
-
-
-def vision_runtime_remove() -> dict:
-    """删掉运行时（换解释器 / 回收空间）。"""
-    with RT.lock:
-        if RT.vis_rt_state == "installing":
-            return {"ok": False, "error": "正在安装中，稍后再试"}
-        RT.vis_rt_state = "absent"
-        RT.vis_rt_pct = 0
-        RT.vis_rt_error = ""
-    if VISION_RT_DIR.exists():
-        shutil.rmtree(VISION_RT_DIR, ignore_errors=True)
-    return {"ok": True}
-
-
-def vision_start() -> dict:
-    with RT.lock:
-        if RT.vis_proc and RT.vis_proc.poll() is None:
-            return {"ok": True, "already": True}
-        if RT.vis_starting:
-            return {"ok": True, "starting": True}
-        RT.vis_starting = True
-        RT.vis_error = ""
-        gen = RT.vis_gen
-
-    if not (VISION_DIR / "run_server.py").is_file():
-        with RT.lock:
-            RT.vis_starting = False
-        return {"ok": False, "error": f"识别模块缺失：{VISION_DIR}"}
-
-    # 端口上已经有服务（上次残留 / 用户自己起的）→ 直接复用
-    if vision_health() is not None:
-        with RT.lock:
-            RT.vis_starting = False
-            RT.vis_ready = True
-        RT.add_log(f"{VISION_PORT} 上已有识别服务，直接复用", "warn")
-        return {"ok": True, "reused": True}
-
-    def worker() -> None:
-        try:
-            py = _vision_python()
-            backend = _vision_backend()
-            RT.add_log(f"识别服务解释器：{py}（来源：{VISION_PY_SOURCE}，后端 {backend}）", "info")
-            if not py.exists():
-                raise RuntimeError(f"找不到 Python 解释器：{py}")
-            miss = _vision_missing_deps(py, backend)
-            if miss:
-                raise RuntimeError(
-                    f"该解释器缺少 AI 识别依赖（后端 {backend}）：{', '.join(miss)}。"
-                    f"请在设置里把「AI 识别 Python」指到已安装这些依赖的解释器"
-                    f"（在识别模块目录执行 pip install -r requirements.txt），"
-                    f"或给当前解释器装上它们；也可以设 FSC_VISION_BACKEND=torch 回退。")
-            flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
-            env = dict(os.environ)
-            env.setdefault("PYTHONIOENCODING", "utf-8")
-            env["FSC_VISION_PORT"] = str(VISION_PORT)
-            proc = subprocess.Popen(
-                [str(py), "run_server.py"],
-                cwd=str(VISION_DIR), env=env, creationflags=flags,
-                stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                encoding="utf-8", errors="replace", bufsize=1,
-            )
-            with RT.lock:
-                RT.vis_proc = proc
-                RT.vis_spawn_ts = time.time()
-                RT.vis_starting = False
-            RT.add_log(f"识别服务已拉起（PID {proc.pid}）", "info")
-
-            # 读日志（后台），同时等健康
-            def reader() -> None:
-                try:
-                    for line in proc.stdout:  # type: ignore[union-attr]
-                        line = (line or "").rstrip()
-                        if line:
-                            RT.add_log("[vision] " + line, "info")
-                except Exception:  # noqa: BLE001
-                    pass
-            threading.Thread(target=reader, daemon=True, name="vision-log").start()
-
-            deadline = time.time() + 60
-            while time.time() < deadline:
-                if proc.poll() is not None:
-                    raise RuntimeError(f"识别服务启动即退出（code {proc.returncode}）")
-                if vision_health() is not None:
-                    with RT.lock:
-                        if RT.vis_gen != gen:      # 期间用户点了停止
-                            try:
-                                proc.terminate()
-                            except Exception:  # noqa: BLE001
-                                pass
-                            return
-                        RT.vis_ready = True
-                    RT.add_log("识别服务就绪", "ok")
-                    return
-                time.sleep(0.5)
-            raise RuntimeError("识别服务 60s 内未就绪")
-        except Exception as e:  # noqa: BLE001
-            with RT.lock:
-                RT.vis_error = f"{type(e).__name__}: {e}"
-                RT.vis_starting = False
-            RT.add_log(f"识别服务启动失败：{RT.vis_error}", "err")
-
-    threading.Thread(target=worker, daemon=True, name="vision-start").start()
-    return {"ok": True, "starting": True}
-
-
-def vision_stop() -> dict:
-    with RT.lock:
-        RT.vis_gen += 1
-        proc = RT.vis_proc
-        RT.vis_proc = None
-        RT.vis_ready = False
-        RT.vis_starting = False
-    # 先礼貌请求退出（释放 CUDA 上下文），再兜底 kill
-    _vision_http("/shutdown", {}, timeout=3.0)
-    if proc is not None and proc.poll() is None:
-        try:
-            proc.wait(timeout=8)
-        except subprocess.TimeoutExpired:
-            try:
-                proc.terminate()
-                proc.wait(timeout=5)
-            except Exception:  # noqa: BLE001
-                try:
-                    proc.kill()
-                except Exception:  # noqa: BLE001
-                    pass
-    RT.add_log("识别服务已停止", "info")
-    return {"ok": True}
-
-
-def vision_open(video: str) -> dict:
-    r = vision_start()
-    if not r.get("ok"):
-        return r
-    # 等就绪（最多 60s）
-    deadline = time.time() + 60
-    while time.time() < deadline:
-        if vision_health() is not None:
-            break
-        time.sleep(0.5)
-    else:
-        return {"ok": False, "error": "识别服务未就绪"}
-    return _vision_http("/open", {"video": video}, timeout=20.0) or {
-        "ok": False, "error": "识别服务无响应"}
-
-
-def vision_close() -> dict:
-    r = _vision_http("/close", {}, timeout=30.0)
-    return r or {"ok": True}
-
-
-def vision_actions(from_ms: float, to_ms: float) -> dict:
-    # 必须用定点格式：1e18 会被格式化成 `1e+18`，URL 查询里的 `+` 解码成空格，
-    # 视觉服务解析 to_ms 失败并直接断开连接（AI live 因此永远 feed 空表）。
-    r = _vision_http(
-        f"/actions?from_ms={from_ms:.0f}&to_ms={to_ms:.0f}", timeout=3.0)
-    return r or {"ok": False, "actions": [], "coverage_ms": 0}
-
-
-def vision_reclaim_idle() -> None:
-    """空闲回收：无任务且超时 → 停服务释放显存（由看护线程周期调用）。"""
-    with RT.lock:
-        if not RT.vis_proc or RT.vis_proc.poll() is not None:
-            return
-    h = vision_health()
-    if not h:
-        return
-    try:
-        idle_min = float(h.get("idle_sec", 0)) / 60.0
-    except (TypeError, ValueError):
-        return
-    if h.get("engine_state") != "idle":
-        return
-    try:
-        cfg = json.loads((VISION_DIR / "config.json").read_text(encoding="utf-8"))
-        limit = float((cfg.get("runtime") or {}).get("idle_release_min", 10) or 0)
-    except Exception:  # noqa: BLE001
-        limit = 10.0
-    if limit > 0 and idle_min >= limit:
-        RT.add_log(f"识别服务空闲 {idle_min:.0f} 分钟，释放显存", "info")
-        vision_stop()
-
-
 def library_state_payload() -> dict:
     """媒体库只读状态（旧 /api/library/state 的实现，搬到新路由后复用）。"""
     lib = _get_library()
@@ -2916,9 +817,7 @@ def state_payload() -> dict:
         "version": app_version()["name"],
         "versionInfo": app_version(),
         "uptime": round(uptime, 1),
-        "host": {"port": UI_API_PORT, "lan_ip": lan_ip(), "started_at": RT.started_at,
-                 "lan_api_port": LAN_API_PORT,
-                 "lan_api_url": f"http://{lan_ip()}:{LAN_API_PORT}"},
+        "host": {"port": UI_API_PORT, "started_at": RT.started_at},
         "dlna": {
             "running": dlna_on,
             "starting": dlna_starting,
@@ -2928,11 +827,6 @@ def state_payload() -> dict:
             "roots": s.get("dlna_roots") or [],
             "logs": dlna_logs,
         },
-        "subtitle": sub_state(),
-        # UI 每秒聚合轮询：/state 用 1.5s 短超时，别让一次慢探测拖住整包状态
-        "vision": vision_state(state_timeout=1.5),
-        "translate": sub_translate_stats(),
-        "sync": SYNC.public(),
         "update": _update_status(),
         "gpu": gpu_info(),
         "sys": sys_info(),
@@ -3042,18 +936,8 @@ class Handler(BaseHTTPRequestHandler):
                 with RT.lock:
                     logs_snap = list(RT.logs[-300:])
                 self._json({"ok": True, "logs": logs_snap})
-            elif path == "/api/sync":
-                self._json({"ok": True, "sync": SYNC.public()})
-            elif path == "/api/subtitle/config":
-                self._json(subtitle_config())
-            elif path == "/api/subtitle/models":
-                self._json(subtitle_models())
-            elif path == "/api/subtitle/asr-models":
-                self._json(asr_models())
             elif path == "/api/update/check":
                 self._json(update_check())
-            elif path == "/api/models/catalog":
-                self._json(models_catalog_payload())
             elif path == "/api/library/stream":
                 # 本地直连流（内置播放器主路径）：支持 Range/206，**不经过 DLNA**。
                 # 只允许媒体库目录/DLNA 共享目录里的文件（UI API 仅监听 127.0.0.1）。
@@ -3222,17 +1106,6 @@ class Handler(BaseHTTPRequestHandler):
                 self._json({"ok": True, "items": items,
                             "scanning": lib.scanning, "progress": lib.scan_progress,
                             "last_scan": lib.last_scan})
-            elif path == "/api/vision/state":
-                # UI 每 2s 轮询：/state 用 1.5s 短超时（预热余量交给 4s 的场景）
-                payload = vision_state(state_timeout=1.5)
-                payload["runtime"] = vision_runtime_state()
-                self._json(payload)
-            elif path == "/api/vision/actions":
-                from urllib.parse import parse_qs as _pqs9, urlparse as _up9
-                q = _pqs9(_up9(self.path).query)
-                a = float((q.get("from_ms") or ["0"])[0] or 0)
-                b = float((q.get("to_ms") or ["1e18"])[0] or 1e18)
-                self._json(vision_actions(a, b))
             elif path == "/api/device/state":
                 d = _get_device()
                 st = d["ch"].state_dict()
@@ -3243,10 +1116,6 @@ class Handler(BaseHTTPRequestHandler):
                 self._json({"ok": True, "device": st})
             elif path == "/api/library/state":
                 self._json(library_state_payload())
-            elif path == "/api/lc/state":
-                st = _get_lc().state()
-                st["mt_ok"] = _lc_mt_ok()
-                self._json({"ok": True, "lc": st})
             elif path == "/api/library/thumb":
                 # 缩略图：name 必须是纯文件名（防路径穿越），只服务 thumb 目录
                 from urllib.parse import parse_qs, urlparse as _up
@@ -3345,40 +1214,6 @@ class Handler(BaseHTTPRequestHandler):
             elif path == "/api/sync/tick":
                 d = _get_device()
                 t_now = float(body.get("t") or 0)
-                # AI 实时模式：每拍从引擎拉一次全量动作表（引擎侧已整体重算）。
-                # 全量拉取而非增量，是为了让"前缀重算"的修正能立刻反映到设备上；
-                # 22 分钟片约 4000 个点，JSON 约 100KB，本地环回 20ms 一拍可接受。
-                # 若日后成为瓶颈，改为按 coverage 变化触发（引擎 coverage_ms 单调）。
-                if d["sync"].live:
-                    act = vision_actions(0, 1e18)
-                    if act.get("ok"):
-                        d["sync"].feed_live(act.get("actions") or [],
-                                            float(act.get("coverage_ms") or 0))
-                elif not d["arbiter"].quick.is_orgasm and not d["sync"].active:
-                    # 自愈：AI 识别正在跑、设备在线，但会期还没切到 live —— 例如
-                    # /api/vision/open 时引擎尚未就绪（live 不会置位），或识别服务
-                    # 被复用/重启后会话状态丢了。此时脚本也加载不出（AI 模式没有
-                    # 磁盘脚本），tick 会一直空转，设备一帧都收不到。
-                    # 只在"确认识别在跑"时才升级，避免误伤脚本模式。
-                    # 节流：自愈是补救路径，至少间隔 5s 探一次（探测走 1.0s 短超时），
-                    # 不让最坏 2.5s 的 /health + /state 拖住 20ms 一拍的 tick。
-                    _now = time.monotonic()
-                    if _now - _LIVE_HEAL_AT[0] >= 5.0:
-                        _LIVE_HEAL_AT[0] = _now
-                        try:
-                            _vs = vision_state(state_timeout=1.0)
-                            _job = (_vs or {}).get("job") or {}
-                            _estate = (_vs or {}).get("engine_state") or "idle"
-                            if ((_vs or {}).get("running") and _job.get("video")
-                                    and _estate in ("warming", "running", "done")):
-                                _lr = d["arbiter"].start_live(str(_job["video"]))
-                                if _lr.get("ok") and d["sync"].live:
-                                    act = vision_actions(0, 1e18)
-                                    if act.get("ok"):
-                                        d["sync"].feed_live(act.get("actions") or [],
-                                                            float(act.get("coverage_ms") or 0))
-                        except Exception:  # noqa: BLE001
-                            pass
                 # rate = 播放倍速：段速要乘它（手机端 computeMove 的 playbackRate）
                 d["sync"].tick(t_now, float(body.get("rate") or 1))
                 # 「跳过无动作」：判定出静止段时把快进目标带回界面（seek 语义，Q2 裁定）
@@ -3401,41 +1236,6 @@ class Handler(BaseHTTPRequestHandler):
                     self._json({"ok": True, "devices": d["ch"].submit(d["ch"].scan(10.0), timeout=50)})
                 except Exception as e:
                     self._json({"ok": False, "error": f"{type(e).__name__}: {e}"})
-            elif path == "/api/vision/start":
-                self._json(vision_start())
-            elif path == "/api/vision/stop":
-                self._json(vision_stop())
-            elif path == "/api/vision/open":
-                vp = str(body.get("video") or "")
-                if not vp:
-                    self._json({"ok": False, "error": "缺少 video"}, 400)
-                    return
-                r = vision_open(vp)
-                # 引擎起来后把设备同步切到 live 模式：动作由 /api/vision/actions
-                # 增量喂入，下发路径与脚本模式完全共用（SyncEngine._apply）。
-                if r.get("ok"):
-                    d = _get_device()
-                    if d["ch"].state.connected:
-                        d["arbiter"].start_live(vp)
-                        r["live"] = True
-                self._json(r)
-            elif path == "/api/vision/close":
-                r = vision_close()
-                try:
-                    d = _get_device()
-                    if d["sync"].live:
-                        d["sync"].stop()
-                except Exception:  # noqa: BLE001
-                    pass
-                self._json(r)
-            elif path == "/api/vision/auto":
-                with RT.lock:
-                    RT.vis_auto = bool(body.get("on", True))
-                self._json({"ok": True, "auto": RT.vis_auto})
-            elif path == "/api/vision/runtime/install":
-                self._json(vision_runtime_install(str(body.get("python") or "")))
-            elif path == "/api/vision/runtime/remove":
-                self._json(vision_runtime_remove())
             elif path == "/api/device/connect":
                 d = _get_device()
                 addr = str(body.get("address") or "")
@@ -3447,17 +1247,6 @@ class Handler(BaseHTTPRequestHandler):
                 # 空闲时间戳，一连上缓动可能立刻开跑
                 if _DEV["obj"] and _DEV["obj"]["ch"].state.connected:
                     _DEV["obj"]["quick"].note_external()
-                # 用户常常"先开 AI、后连设备"：open 时没连上就不会进 live 模式，
-                # 这里补一次，否则识别在跑但动作永远不下发。
-                try:
-                    _st = vision_state()
-                    _job = (_st or {}).get("job") or {}
-                    if (_st or {}).get("running") and _job.get("video"):
-                        _r = d["arbiter"].start_live(str(_job["video"]))
-                        _conn = dict(_conn)
-                        _conn["live"] = bool(_r.get("ok"))
-                except Exception:  # noqa: BLE001
-                    pass
                 self._json(_conn)
             elif path == "/api/device/disconnect":
                 d = _get_device()
@@ -3606,30 +1395,6 @@ class Handler(BaseHTTPRequestHandler):
                 _get_library().set_progress(vp2, float(body.get("pos") or 0),
                                             float(body.get("dur") or 0), time.time())
                 self._json({"ok": True})
-            elif path == "/api/lc/start":
-                lang = str(body.get("lang") or "ja")
-                # 预热环节（R124·对齐手机端 R104）：识别模型=Qwen 时走字幕服务正常启动
-                # （它负责拉翻译+预热）；=lccapture 时字幕服务只拉翻译。没在跑就拉起。
-                # 接入正常预热环节：字幕服务没跑就按标准链路拉起（sub_start →
-                # server_app 按当前识别模型装配 backend + 拉翻译 + 预热；lccapture
-                # 模式不占显存）；已在跑则补一针翻译预热（防空闲回收后首句等冷启动）。
-                try:
-                    sub_running = RT.sub_proc and RT.sub_proc.poll() is None
-                    if not sub_running:
-                        threading.Thread(target=lambda: sub_start(),
-                                         daemon=True, name="lc-substart").start()
-                    else:
-                        threading.Thread(target=lambda: _lc_warm_quietly(),
-                                         daemon=True, name="lc-warm").start()
-                except Exception:
-                    pass
-                st = _get_lc().start(lang)
-                RT.add_log("AI 字幕已开启（Win11 实时字幕 · %s）" % ("英语" if lang == "en" else "日语"))
-                self._json({"ok": True, "lc": st})
-            elif path == "/api/lc/stop":
-                st = _get_lc().stop()
-                RT.add_log("PC 直听字幕已停止")
-                self._json({"ok": True, "lc": st})
             elif path == "/api/dlna/start":
                 self._json(dlna_start(body.get("port"), body.get("roots")))
             elif path == "/api/dlna/stop":
@@ -3663,41 +1428,12 @@ class Handler(BaseHTTPRequestHandler):
                     })
                 else:
                     self._json({"ok": True, "roots": s.get("dlna_roots")})
-            elif path == "/api/subtitle/start":
-                res = sub_start()
-                # 契约 B：启动响应也带档位建议（数值，秒），客户端据此自适应分块
-                res["recommended_chunk_sec"] = headset_status()["recommended_chunk_sec"]
-                self._json(res)
-            elif path == "/api/subtitle/stop":
-                self._json(sub_stop())
-            elif path == "/api/subtitle/reclaim":
-                self._json(sub_reclaim())
-            elif path == "/api/subtitle/config":
-                self._json(save_subtitle_config(body))
-            elif path == "/api/models/download":
-                self._json(model_download_start(body))
             elif path == "/api/update/check":
                 self._json(update_check())
             elif path == "/api/update/download":
                 self._json(update_download())
             elif path == "/api/update/install":
                 self._json(update_install())
-            elif path == "/api/subtitle/translate-test":
-                self._json(sub_translate_selftest((body.get("text") or "").strip()))
-            elif path == "/api/sync/devices":
-                self._json(SYNC.list_devices())
-            elif path == "/api/sync/connect":
-                self._json(SYNC.connect((body.get("serial") or "").strip()))
-            elif path == "/api/sync/disconnect":
-                self._json(SYNC.disconnect())
-            elif path == "/api/sync/run":
-                self._json(SYNC.sync((body.get("kind") or "").strip()))
-            elif path == "/api/sync/settings":
-                res = save_settings(body)          # 失败透传 ok/error，同 /api/settings（F11）
-                if res.get("ok") is False:
-                    self._json(res)
-                else:
-                    self._json({"ok": True, "settings": res})
             elif path == "/api/library/script":
                 # 手动选择 .funscript（前端 vlPickScript）：此前 do_POST 无此分支，
                 # 该按钮 100% 失败（404）。按任意脚本路径解析动作并返回（两种历史
@@ -3870,11 +1606,7 @@ def _update_wait_ports() -> list:
     "无法自动关闭所有应用程序" → 中止并回滚）。所以交接期必须保证安装目录里没有
     活着的进程；这些进程各自握着下面这些端口，端口空了就说明它们真的退干净了。
     """
-    ports = [SUBTITLE_PORT, UI_API_PORT, LAN_API_PORT]
-    try:
-        ports.append(_audiocpp_port())
-    except Exception:
-        ports.append(8083)
+    ports = [UI_API_PORT]
     out = []
     for p in ports:
         try:
@@ -3897,7 +1629,7 @@ def _build_update_waiter(appdir: Path, setup: Path, app_exe: Path,
     1.0.39 的用户实测就是这个：卡在"正在关闭应用程序…"→"正在撤销修改…"，
     而手动双击同一个安装包却正常（那时没有"安装目录里的 python"）。
 
-    .cmd 放在 `data\\` 下（Inno 的 [Files]/[InstallDelete] 从不碰 data\\，见
+    .cmd 放在 `var\\data\\` 下（Inno 的 [Files]/[InstallDelete] 从不碰用户数据区，见
     setup.iss 的说明），所以它自己不会成为"待覆盖文件"。整份脚本**只用 ASCII**：
     中文日志由调用方先写进日志文件（UTF-8），批处理只追加 ASCII 状态行，
     免得踩批处理的代码页坑。
@@ -3937,8 +1669,7 @@ exit /b 2
 >>"%LOG%" echo [waiter] host exited (no %EXENAME% process left)
 
 rem ---- 2) wait until child processes release our ports (up to ~120s) ----
-rem (the subtitle / audiocpp services also live inside the install dir; if any of
-rem  them is still alive the installer's RestartManager will stall and abort)
+rem (if any process still holds our ports the installer's RestartManager will stall and abort)
 set /a _n=0
 :wait_ports
 set "_busy="
@@ -3984,7 +1715,7 @@ def update_install() -> dict:
       · 更致命的是 1.0.39 用户实测：交接进程自己在安装目录里 ⇒ Inno 的
         RestartManager 把它当成"占着待覆盖文件的应用"，关不掉 → 静默安装中止回滚
         （界面表现："正在关闭应用程序…"卡 30 秒 → "正在撤销修改…"）。
-    现在交接进程是系统自带的 `cmd.exe` + 一份写在 `data\\update\\` 里的 .cmd：
+    现在交接进程是系统自带的 `cmd.exe` + 一份写在 `var\\data\\update\\` 里的 .cmd：
     安装目录里不再有任何属于我们的活进程，且会**先等端口释放**再装。
     """
     with _UPDATE_LOCK:
@@ -4031,469 +1762,6 @@ def update_install() -> dict:
                "warn")
     request_quit()
     return {"ok": True}
-
-
-class HeadsetHandler(BaseHTTPRequestHandler):
-    """头显（Quest/PICO）专用接口，绑 0.0.0.0。
-
-    **只放开这四个路由**，其余一律 403：
-
-      GET  /api/headset/status        模型起来没有（头显轮询用）
-      GET  /api/subtitle/cache        兼容桩（缓存功能已删）：恒回"未命中"
-      POST /api/subtitle/start        请求 PC 拉起 ASR + 翻译服务
-      POST /api/subtitle/cache/save   兼容桩（缓存功能已删）：只回 ok:false
-
-    字幕缓存功能已移除（Round 53），但**已发布的头显 APK 仍会调这两个接口**——
-    路由保留成空壳，让旧版头显拿到 hit:false 走正常识别路径、存档失败被它
-    静默忽略，而不是撞 403/404 走异常分支（头显侧协议零改动）。
-
-    设计取舍：8790 上挂着设置、设备同步（会调 adb）、退出……
-    把它绑到局域网就等于把这些全开了。所以这里另起一个端口、另写一个 Handler，
-    白名单是"正向枚举"的——新增路由必须显式加进来，不可能因为漏了一处判断而
-    意外暴露。头显是可信设备，但局域网不一定只有头显。
-    """
-
-    server_version = "FSHost-Headset/1.0"
-    # 头显端 OkHttp 不需要 CORS（不是浏览器）；去掉 ACAO * 是安全收紧——
-    # 否则任意网页都能跨域读这四个接口的响应（里面含视频路径、服务状态）。
-
-    # ---- 工具 ----
-    def _json(self, obj, code: int = 200) -> None:
-        body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
-        self.send_response(code)
-        self.send_header("Content-Type", "application/json; charset=utf-8")
-        self.send_header("Content-Length", str(len(body)))
-        self.send_header("Cache-Control", "no-store")
-        self.end_headers()
-        self.wfile.write(body)
-
-    def _deny(self, path: str) -> None:
-        log.warning("[头显] 拒绝未开放路径 %s（来自 %s）", path, self.client_address[0])
-        self._json({"ok": False, "error": "该接口不对局域网开放"}, 403)
-
-    def _query(self) -> dict:
-        return urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
-
-    def _drain(self) -> dict:
-        n = int(self.headers.get("Content-Length") or 0)
-        if n <= 0:
-            return {}
-        if n > Handler.MAX_BODY_BYTES:
-            raise ValueError("请求体过大")
-        try:
-            raw = self.rfile.read(n)
-            return json.loads(raw.decode("utf-8")) if raw else {}
-        except Exception:
-            return {}
-
-    # ---- 路由 ----
-    def do_GET(self) -> None:  # noqa: N802
-        path = self.path.split("?")[0]
-        try:
-            if path == "/api/headset/status":
-                self._json(headset_status())
-            elif path == "/api/subtitle/cache":
-                # 兼容桩：缓存已删，恒回"未命中"——头显据此走正常识别路径
-                self._json({"ok": True, "hit": False, "resolved":
-                            (self._query().get("video") or [""])[0]})
-            else:
-                self._deny(path)
-        except Exception:
-            # 局域网接口不回内部细节（路径/配置文件名都在异常文本里），只给通用文案
-            self._json({"ok": False, "error": "服务器内部错误"}, 500)
-
-    def do_POST(self) -> None:  # noqa: N802
-        path = self.path.split("?")[0]
-        try:
-            body = self._drain()
-        except ValueError as e:
-            self._json({"ok": False, "error": str(e)}, 413)
-            return
-        except Exception:
-            self._json({"ok": False, "error": "请求体解析失败"}, 400)
-            return
-        try:
-            if path == "/api/subtitle/start":
-                RT.add_log(f"头显（{self.client_address[0]}）请求启动字幕服务", "info")
-                res = sub_start()
-                # 契约 B：启动响应带档位建议（数值，秒；与 /api/headset/status、
-                # 8756 /transcribe 同一口径），客户端据此自适应音频分块时长
-                res["recommended_chunk_sec"] = headset_status()["recommended_chunk_sec"]
-                self._json(res)
-            elif path == "/api/subtitle/cache/save":
-                # 兼容桩：缓存已删，如实回失败——旧版头显会忽略它，照常继续
-                self._json({"ok": False, "error": "字幕缓存功能已移除"})
-            else:
-                self._deny(path)
-        except Exception:
-            self._json({"ok": False, "error": "服务器内部错误"}, 500)
-
-    def do_OPTIONS(self) -> None:  # noqa: N802
-        self._json({"ok": True})
-
-    def log_message(self, fmt: str, *args) -> None:
-        log.info("[头显] %s %s", self.client_address[0], fmt % args)
-
-
-# ---------------------------------------------------------------- 字幕服务配置
-def asr_models() -> dict:
-    """枚举可选的识别模型：扫描 models\ 下支持格式（R72）。
-
-    支持格式 = audio.cpp qwen3_asr 吃的 HF 单文件形态——目录含
-    model.safetensors + config.json，且 config 顶层 model_type 是
-    qwen3_asr。用户自己下载的更好模型放进 models\ 即出现在下拉里，
-    不受内置目录清单约束；清单里的模型本地没有同样不出现。
-    value 与 config 既有格式一致（相对 vendor\subtitle 的路径），
-    选什么存什么，引擎侧零改动。
-    """
-    out = []
-    # Win11 实时字幕（lccapture）已从产品移除：不再暴露识别模型选项。
-    if MODELS_DIR.exists():
-        for d in sorted(MODELS_DIR.iterdir()):
-            if not d.is_dir() or d.name.startswith("."):
-                continue
-            cfg_file = d / "config.json"
-            if not ((d / "model.safetensors").is_file() and cfg_file.is_file()):
-                continue
-            try:
-                mt = str((json.loads(cfg_file.read_text(encoding="utf-8")) or {}).get("model_type") or "")
-            except Exception:
-                continue
-            if mt != "qwen3_asr":
-                continue
-            out.append({"name": d.name, "value": "../../models/" + d.name})
-    return {"ok": True, "models": out}
-
-
-def subtitle_models() -> dict:
-    """枚举安装目录 models\ 下的 GGUF（UI 本地翻译模型下拉的数据源）。
-
-    展示名优先用模型目录名（如 Sakura-7B-Qwen2.5-v1.0）；同一目录有多个量化
-    或模型裸放在根目录时退回文件名（自带量化后缀，可区分）。path 是相对
-    vendor\subtitle 的路径——与 config 的既有格式一致，translate_engine 按
-    自身目录解析，UI 选什么就存什么，用户不再接触路径。
-    """
-    out = []
-    if MODELS_DIR.exists():
-        seen = set()
-        for p in sorted(MODELS_DIR.rglob("*.gguf")):
-            try:
-                rel = os.path.relpath(p, SUBTITLE_DIR).replace("\\", "/")
-                size_gb = p.stat().st_size / (1024 ** 3)
-            except Exception:
-                continue
-            label = p.parent.name if p.parent != MODELS_DIR else p.stem
-            if label in seen:          # 同目录多个量化版本：用文件名区分
-                label = p.stem
-            seen.add(label)
-            out.append({"name": label, "path": rel, "size_gb": round(size_gb, 1)})
-    return {"ok": True, "dir": str(MODELS_DIR), "models": out}
-
-
-def subtitle_config() -> dict:
-    cfg_file = subtitle_cfg_path()
-    try:
-        cfg = json.loads(cfg_file.read_text(encoding="utf-8")) if cfg_file.exists() else {}
-    except Exception as e:
-        return {"ok": False, "error": str(e)}
-    # API Key 不回明文给前端（只回 api_key_set / api_key_tail，前端显示占位符）
-    return {"ok": True, "path": str(cfg_file), "config": _mask_translate_secrets(cfg)}
-
-
-def save_subtitle_config(patch: dict) -> dict:
-    """写回 config.json（asr/vad/segment/translate 分组）。
-
-    · **所有组**都做一层深合并（F01）：前端经常只回传某个子段，例如切换识别模型时发
-      `{"asr":{"audiocpp":{"model": …}}}`。若按组整体替换，`asr.audiocpp` 会被换成
-      `{"model": …}` 一个键——port/threads/backend 等**全部被静默抹掉并持久化**，
-      而 stream_bridge 的上游地址依赖 port，结果"切一次模型 = 流式字幕整条失效 +
-      配置数据丢失"，界面上还恢复不了。
-    · translate 组此前就靠这层深合并保住 openai 段的 api_key_env/temperature 等键，
-      现在这条规则对 asr 等组一视同仁（判据只有一份）。
-    · 打码过的 api_key（空串或含 *）不会写回，避免把掩码存进配置。
-    """
-    cfg_file = subtitle_cfg_path()
-    try:
-        patch = _strip_masked_keys(patch or {})
-        with _SUBTITLE_FILE_LOCK:
-            cfg = json.loads(cfg_file.read_text(encoding="utf-8")) if cfg_file.exists() else {}
-            for group, values in patch.items():
-                if isinstance(values, dict) and isinstance(cfg.get(group), dict):
-                    # 一层深合并：子段两边都是 dict 就逐键合并，否则整键替换
-                    for k, v in values.items():
-                        if isinstance(v, dict) and isinstance(cfg[group].get(k), dict):
-                            cfg[group][k].update(v)          # 深一层：audiocpp/openai/local/ollama 段
-                        else:
-                            cfg[group][k] = v
-                else:
-                    cfg[group] = values
-            tmp = cfg_file.with_suffix(".json.tmp")
-            tmp.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
-            os.replace(tmp, cfg_file)
-        RT.add_log("字幕服务配置已保存（重启服务后生效）", "ok")
-        return {"ok": True, "config": _mask_translate_secrets(cfg)}
-    except Exception as e:
-        return {"ok": False, "error": str(e)}
-
-
-# 术语表功能已整体移除（Round 53）：词表文件、热词注入、译文修补、CSV 导入导出与
-# /api/glossary* 接口全部删除。
-
-# ================================================================ 设备同步
-# 复用 vendor/dlna 的 funscript_sync / video_sync（两者接口一致：
-# Config(local_folder/device_folder/adb_path/force_full/delete_extra) +
-# Controller(get_adb/connect_usb/run_sync)）。本应用只做统一编排与状态上报。
-SYNC_KINDS = {
-    "script": {
-        "label": "脚本（.funscript）",
-        "module": "funscript_sync",
-        "config": "FunscriptSyncConfig",
-        "controller": "FunscriptSyncController",
-        "local_key": "script_folder",
-        "device_key": "device_folder_script",
-    },
-    "video": {
-        "label": "视频",
-        "module": "video_sync",
-        "config": "VideoSyncConfig",
-        "controller": "VideoSyncController",
-        "local_key": "video_folder",
-        "device_key": "device_folder_video",
-    },
-}
-
-
-class SyncSlot:
-    """一种同步类型（脚本 / 视频）的运行时状态。"""
-
-    def __init__(self, kind: str) -> None:
-        self.kind = kind
-        self.controller = None
-        self.serial = ""
-        self.device = ""
-        self.busy = False
-        self.logs: list[str] = []
-        self.result: dict | None = None
-        self.error = ""
-
-    def add_log(self, msg: str) -> None:
-        self.logs.append(msg)
-        if len(self.logs) > 400:
-            del self.logs[: len(self.logs) - 400]
-
-    def public(self) -> dict:
-        meta = SYNC_KINDS[self.kind]
-        s = load_settings()
-        return {
-            "kind": self.kind,
-            "label": meta["label"],
-            "busy": self.busy,
-            "connected": bool(self.serial),
-            "serial": self.serial,
-            "device": self.device,
-            "local_folder": s.get(meta["local_key"]) or "",
-            "device_folder": s.get(meta["device_key"]) or "",
-            "error": self.error,
-            "result": self.result,
-            "logs": self.logs[-120:],
-        }
-
-
-class SyncService:
-    """脚本 / 视频 → Quest 的 adb 增量同步编排。"""
-
-    def __init__(self) -> None:
-        self.slots = {k: SyncSlot(k) for k in SYNC_KINDS}
-        self.lock = threading.RLock()
-        self.adb_path = ""
-
-    # ---- 懒加载 vendor 模块 ----
-    def _resolve_adb(self) -> str:
-        """adb 永远用自带的 tools/adb/adb.exe（R74 起界面不再有自定义入口，
-        配置里的历史 adb_path 一律无视）。
-
-        不做任何系统探测：自带版本经过验证，避免悄悄用上用户机器上
-        版本不明/位置不明的 adb。tools/fetch_adb.ps1 负责把 adb 放进来。
-        """
-        return str(APP_DIR / "tools" / "adb" / "adb.exe")
-
-    def _controller(self, kind: str):
-        slot = self.slots[kind]
-        if slot.controller is not None:
-            return slot.controller
-        meta = SYNC_KINDS[kind]
-        sys.path.insert(0, str(VRDLNA_DIR))
-        mod = __import__(meta["module"])
-        s = load_settings()
-        cfg = getattr(mod, meta["config"])()
-        cfg.local_folder = s.get(meta["local_key"]) or ""
-        cfg.device_folder = s.get(meta["device_key"]) or cfg.device_folder
-        cfg.adb_path = self._resolve_adb()
-        cfg.force_full = bool(s.get("sync_force_full"))
-        cfg.delete_extra = bool(s.get("sync_delete_extra"))
-        ctrl = getattr(mod, meta["controller"])(cfg)
-        ctrl.on_log = slot.add_log
-        slot.controller = ctrl
-        return ctrl
-
-    def _apply_settings(self, kind: str) -> None:
-        """把最新设置同步进 vendor 配置对象。"""
-        ctrl = self._controller(kind)
-        meta = SYNC_KINDS[kind]
-        s = load_settings()
-        ctrl.config.local_folder = s.get(meta["local_key"]) or ""
-        ctrl.config.device_folder = s.get(meta["device_key"]) or ctrl.config.device_folder
-        ctrl.config.adb_path = self._resolve_adb()
-        ctrl.config.force_full = bool(s.get("sync_force_full"))
-        ctrl.config.delete_extra = bool(s.get("sync_delete_extra"))
-
-    # ---- adb ----
-    def adb(self):
-        return self._controller("script").get_adb()
-
-    def adb_path_resolved(self) -> str:
-        try:
-            return self.adb().adb_path
-        except Exception:
-            # 不把异常写进 script 槽的 error：这个方法在**每次状态轮询**都会被
-            # public() 调到，没装 adb 的机器上同步徽章会永远显示失败+报错，
-            # 而用户可能根本没打算同步。连接/同步路径各自会把真实错误记上。
-            return ""
-
-    def list_devices(self) -> dict:
-        """列出 adb 设备；同时带上每个设备的型号（best-effort）。"""
-        try:
-            adb = self.adb()
-        except Exception as e:
-            return {"ok": False, "error": str(e), "adb": "", "devices": []}
-        try:
-            serials = adb.devices()
-        except Exception as e:
-            return {"ok": False, "error": str(e), "adb": adb.adb_path, "devices": []}
-        out = []
-        for s in serials:
-            model = ""
-            try:
-                model = adb.shell(s, "getprop ro.product.model").strip()
-            except Exception:
-                pass
-            out.append({"serial": s, "model": model, "usb": ":" not in s})
-        return {"ok": True, "adb": adb.adb_path, "devices": out}
-
-    def connect(self, serial: str) -> dict:
-        if not serial:
-            return {"ok": False, "error": "未选择设备"}
-        # verify 是 adb 子进程往返（单次最长 60s，两个 kind 串行）：放锁外——
-        # 持 self.lock 做慢子进程调用时 /api/sync/run、再次 connect 全部排队
-        # （历史"持锁做慢操作=假性没响应"同型）。verify 是幂等读操作，锁外安全。
-        verified = {}
-        for kind in SYNC_KINDS:
-            self._apply_settings(kind)
-            ctrl = self._controller(kind)
-            try:
-                ctrl.get_adb().verify_device(serial)
-                verified[kind] = ""
-            except Exception as e:
-                verified[kind] = str(e)
-        with self.lock:
-            res = {"ok": False, "serial": serial}
-            for kind in SYNC_KINDS:
-                ctrl = self._controller(kind)
-                err = verified.get(kind) or ""
-                if err:
-                    # R125 修复（全项目审查中危）：verify 失败必须清空本槽与控制器上
-                    # 残留的旧 serial——旧代码只记 error，槽里仍是上一台设备，
-                    # res["ok"]（只判槽位非空）照样 true 并谎报"已连接新设备"，
-                    # 之后 /api/sync/run 把文件推到非预期设备。ctrl.serial 是
-                    # run_sync 实际使用的值，两处都要清。
-                    ctrl.serial = ""
-                    self.slots[kind].serial = ""
-                    self.slots[kind].device = ""
-                    self.slots[kind].error = err
-                    res["error"] = err
-                else:
-                    ctrl.serial = serial
-                    self.slots[kind].serial = serial
-                    self.slots[kind].device = serial
-                    self.slots[kind].error = ""
-            # ok = 本次所有通道 verify 都成功（slot.serial == 本次请求的 serial），
-            # 而不是"槽位非空"——后者会把上一台设备的残留当成连接成功。
-            res["ok"] = all(
-                s.serial == serial for s in self.slots.values()
-            ) and not res.get("error")
-            RT.add_log(
-                f"设备已连接：{serial}" if res["ok"] else f"设备连接失败：{res.get('error')}",
-                "ok" if res["ok"] else "err",
-            )
-            return res
-
-    def disconnect(self) -> dict:
-        with self.lock:
-            for slot in self.slots.values():
-                slot.serial = ""
-                slot.device = ""
-                if slot.controller is not None:
-                    slot.controller.serial = ""
-            RT.add_log("已断开设备", "info")
-            return {"ok": True}
-
-    # ---- 同步 ----
-    def sync(self, kind: str) -> dict:
-        if kind not in SYNC_KINDS:
-            return {"ok": False, "error": "未知的同步类型"}
-        slot = self.slots[kind]
-        # busy 检查与置位必须同锁：两个并发 /api/sync/run 曾能同时通过检查
-        # （间隔里还有模块加载），各自起一条同步线程互相踩。
-        with self.lock:
-            if slot.busy:
-                return {"ok": False, "error": "该类型正在同步中"}
-            s = load_settings()
-            meta = SYNC_KINDS[kind]
-            folder = s.get(meta["local_key"]) or ""
-            if not folder or not os.path.isdir(folder):
-                return {"ok": False, "error": "请先选择有效的本地目录"}
-            if not slot.serial:
-                return {"ok": False, "error": "请先连接设备"}
-            self._apply_settings(kind)
-            slot.busy = True
-            slot.error = ""
-            slot.result = None
-            slot.logs = []
-        RT.add_log(f"开始同步{meta['label']} → {slot.serial}", "info")
-
-        def _run() -> None:
-            try:
-                res = self._controller(kind).run_sync()
-                if res is None:
-                    slot.error = "同步未执行"
-                else:
-                    local_n, device_n, pushed = res
-                    slot.result = {"local": local_n, "device": device_n, "pushed": pushed}
-                    RT.add_log(
-                        f"{meta['label']}同步完成：本地 {local_n} / 设备 {device_n} / 推送 {pushed}",
-                        "ok",
-                    )
-            except Exception as e:
-                slot.error = f"{type(e).__name__}: {e}"
-                RT.add_log(f"{meta['label']}同步失败：{slot.error}", "err")
-            finally:
-                slot.busy = False
-
-        threading.Thread(target=_run, daemon=True, name=f"sync-{kind}").start()
-        return {"ok": True, "busy": True}
-
-    def public(self) -> dict:
-        return {
-            "adb_path": self.adb_path_resolved(),
-            "connected": any(s.serial for s in self.slots.values()),
-            "serial": next((s.serial for s in self.slots.values() if s.serial), ""),
-            "force_full": bool(load_settings().get("sync_force_full")),
-            "delete_extra": bool(load_settings().get("sync_delete_extra")),
-            "slots": {k: s.public() for k, s in self.slots.items()},
-        }
-
-
-SYNC = SyncService()
 
 
 # ================================================================ 托盘
@@ -4630,9 +1898,7 @@ def request_quit() -> None:
             except Exception as e:
                 log.warning("销毁窗口失败：%s", e)
         # 无窗口模式（或销毁失败）走到这里。os._exit 会**跳过** run() 的 finally，
-        # 所以必须自己把设备会话、字幕服务（连同 audiocpp 孙进程，约 3GB）和 DLNA 带走：
-        # 否则它们变成孤儿，而下次启动的 reap_orphan_audiocpp 看到 8756 还开着
-        # 会把它当成"在用"，于是永不回收，只能靠手动点「回收残留服务」。
+        # 所以必须自己把设备会话和 DLNA 带走，否则会留下孤儿进程。
         def _device_cleanup() -> None:
             d = _DEV.get("obj")
             if not d:
@@ -4645,7 +1911,7 @@ def request_quit() -> None:
                 d["ch"].submit(d["ch"].disconnect(), timeout=5)   # 断 BLE（短超时，别赖着不退）
             except Exception:
                 pass
-        for _step in (_device_cleanup, TRAY.stop, sub_stop, dlna_stop):
+        for _step in (_device_cleanup, TRAY.stop, dlna_stop):
             try:
                 _step()
             except Exception:
@@ -4897,13 +2163,12 @@ def _create_app_mutex() -> None:
 
 
 def _setup_file_logging() -> None:
-    """把宿主日志同时落到 `<安装目录>\\logs\\host.log`。
+    """把宿主日志同时落到 `<安装目录>\\var\\logs\\host.log`。
 
     打包版是 GUI 子系统程序（`build/nexus.spec`: `console=False`）——没有控制台，
     而 `logging` 此前只装了 stderr handler ⇒ `log.warning/error` **全部被丢弃**。
     这正是"设置文件解析失败""taskkill 失败"这类问题长期无声的直接原因：
-    它们只写 log，用户看不见，事后也无从排查。字幕服务那边早有同类做法
-    （`vendor/subtitle/run_server.py` tee 到 `logs/run_server.log`），宿主一直缺这一半。
+    它们只写 log，用户看不见，事后也无从排查。
     """
     try:
         d = LOGS_DIR
@@ -5005,12 +2270,6 @@ def _apply_device_settings() -> None:
         log.warning("应用设备设置失败：%s", e)
 
 
-# AI 实时会话的"自愈探测"节流戳（见 /api/sync/tick）：识别在跑但会期未进 live 时，
-# 至少间隔 5 秒才探测一次识别服务——自愈是补救路径，不需要每秒盯；单次探测本身
-# 也要短超时，别把 tick 热路径（20ms 一拍）卡在最坏 5s+ 的 /health + /state 上。
-_LIVE_HEAL_AT = [0.0]
-
-
 def _get_device() -> dict:
     """懒加载设备通道（bleak 缺失时也返回对象，只是 connect/scan 会报错）。"""
     with _DEV["lock"]:
@@ -5044,7 +2303,7 @@ _LIB_LOCK = threading.Lock()
 
 
 def _get_library():
-    """媒体库懒加载。加锁（对齐 _get_lc 的 R125 修复）：并发首调会构造两个
+    """媒体库懒加载。加锁（R125 修复）：并发首调会构造两个
     Library 互相覆盖——扫描状态分裂 + library_index.json 跨实例并发写。"""
     global LIB
     if LIB is None:
@@ -5056,72 +2315,6 @@ def _get_library():
                 LIB = Library(DATA_DIR / "library_index.json",
                               DATA_DIR / "library_thumbs")
     return LIB
-
-
-# ---- PC 直听模式：Live Captions 词级字幕（R122；抓取模块 vendor/player/lc_capture.py）----
-_LC_CAP = None
-
-
-def _lc_translate(ja: str, lang: str = "ja") -> str:
-    """定稿句 → 中文：**走字幕服务的正规翻译管线**（R125 LC 适配）。
-
-    旧实现自拼 OpenAI 请求直打 8082，绕开了 Translator 的全部能力：
-    ensure_server 自愈、按语言路由模型与提示词（英语模式曾配日文提示词）、
-    兜底与 key 脱敏。现在调字幕服务的 POST /translate/text（仅本机，
-    fail-closed 回环守卫），与头显字幕共享同一套翻译事实。
-    字幕服务没在跑时由调用方（/api/lc/start）负责拉起。
-    """
-    body = json.dumps({"text": ja, "lang": lang}).encode("utf-8")
-    req = urllib.request.Request(
-        "http://127.0.0.1:%d/translate/text" % SUBTITLE_PORT,   # R125：端口同源（SUBTITLE_PORT 唯一定义）
-        data=body,
-        headers={"Content-Type": "application/json"})
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-    with opener.open(req, timeout=60) as r:
-        d = json.loads(r.read().decode("utf-8"))
-    if not d.get("ok"):
-        raise RuntimeError(d.get("error") or "翻译管线返回失败")
-    return (d.get("translation") or "").strip()
-
-
-def _lc_mt_ok() -> bool:
-    """翻译就绪判定（R125 LC 适配）：读字幕服务 /health 的聚合 mt_warm——
-    与头显放行（headset_status）同一真相源。旧实现硬编码探测 8082，与
-    _lc_translate 的可配置 base_url 口径脱节。字幕服务没跑时视为未就绪。"""
-    try:
-        h = sub_health()
-        if not h:
-            return False
-        return bool(h.get("mt_warm"))
-    except Exception:
-        return False
-
-
-def _lc_warm_quietly() -> None:
-    """预热翻译服务（R123）：触发 llama-server 拉起 + 首句 prefill；失败静默。"""
-    try:
-        _lc_translate("こんにちは", "ja")
-    except Exception as e:
-        log.info("[lc] 翻译预热未完成（首句可能稍慢）：%s", e)
-
-
-_LC_LOCK = threading.Lock()
-
-
-def _get_lc():
-    """LC 抓取器（懒加载；首次 start 才 import/起 LC，不拖慢宿主启动）。
-    R125 修复（审查 low）：加锁——并发首调会构造两个实例互相覆盖，
-    先 start 的实例成为 stop() 摸不到的孤儿抓取线程。"""
-    global _LC_CAP
-    if _LC_CAP is None:
-        with _LC_LOCK:
-            if _LC_CAP is None:
-                sys.path.insert(0, str(APP_DIR / "vendor" / "player"))
-                from lc_capture import LiveCaptionsCapture   # noqa: PLC0415
-
-                _LC_CAP = LiveCaptionsCapture(translate_fn=_lc_translate,
-                                              log=lambda m: log.info("%s", m))
-    return _LC_CAP
 
 
 def _library_scan_bg() -> None:
@@ -5147,21 +2340,12 @@ def run(open_window: bool = True) -> None:
         except Exception as e:
             log.warning("启动检查更新失败（忽略）：%s", e)
     threading.Thread(target=_startup_update_check, daemon=True).start()
-    _migrate_settings_location()  # 设置先搬进安装目录 data\，再谈读它
+    _migrate_settings_location()  # 设置先搬进安装目录 var\data\，再谈读它
     _migrate_settings()          # 先把历史设置里带引号的路径修掉，再读
     s = load_settings()
-    # 用户数据迁移（历史位置 → 安装目录 data\）**必须在任何读取之前显式跑一遍**：
-    # 宿主是安装后第一个起来的进程，此刻旧位置里的 config.json 还带着用户的云端 key；
-    # 一旦被谁先按"模板"读走并写出空 key 的新配置，后续迁移就会因"目标已存在"而跳过，
-    # key 就真丢了。
-    try:
-        up = _user_paths_mod()
-        if up is not None:
-            info = up.ensure_user_data(SUBTITLE_DIR)
-            log.info("用户数据目录：%s（配置 %s）", info["dir"], info["config"].name)
-            log.info("HF 模型缓存：%s", HF_CACHE_DIR)
-    except Exception as e:
-        log.warning("用户数据迁移失败（继续用历史位置）：%s", e)
+    # 用户数据目录（旧 data/logs/run/backup → var\ 的迁移在 user_paths 首次访问时自动完成）
+    log.info("用户数据目录：%s", DATA_DIR)
+    log.info("日志目录：%s", LOGS_DIR)
 
     # 单实例：已经在跑就唤起它的窗口并退出，不再起第二个进程。
     #
@@ -5209,14 +2393,6 @@ def run(open_window: bool = True) -> None:
             return
 
     RT.add_log(f"FunScriptCast-Nexus 启动（{lan_ip()}）", "ok")
-    # 字幕服务的解释器来源：自包含的包和"借用上级 .venv"的包在日志里要能一眼区分，
-    # 否则把 artifacts/app 拷到别的机器上才发现少依赖，会很莫名其妙。
-    if SUBTITLE_PY_SOURCE:
-        log.info("字幕服务解释器来源：%s → %s", SUBTITLE_PY_SOURCE, SUBTITLE_VENV_PY)
-        if "非自包含" in SUBTITLE_PY_SOURCE:
-            RT.add_log(f"字幕服务借用上级目录的 .venv（{SUBTITLE_VENV_PY.parent.parent}）；"
-                       f"要把这个目录拷到别的机器，需先复制 .venv 进来", "warn")
-
     # 新底座（app/）：把只读数据源注入给 /api/v2 路由（P1）
     try:
         from app.api import services as _app_services
@@ -5233,47 +2409,12 @@ def run(open_window: bool = True) -> None:
     threading.Thread(target=httpd.serve_forever, daemon=True, name="ui-api").start()
     log.info("UI/API: http://127.0.0.1:%d", UI_API_PORT)
 
-    # 头显接口：绑局域网，但只放开两个路由（见 HeadsetHandler）。
-    # 起不来（端口被占）不该拖垮整个程序——PC 端自己的功能不受影响。
-    try:
-        lan = ExclusiveHTTPServer(("0.0.0.0", LAN_API_PORT), HeadsetHandler)
-        lan.daemon_threads = True
-        threading.Thread(target=lan.serve_forever, daemon=True, name="headset-api").start()
-        log.info("头显接口: http://%s:%d", lan_ip(), LAN_API_PORT)
-        RT.add_log(f"头显接口已就绪：http://{lan_ip()}:{LAN_API_PORT}", "ok")
-    except Exception as e:
-        log.warning("头显接口启动失败（%s: %s），头显将无法查询状态/拉起模型", type(e).__name__, e)
-        RT.add_log(f"头显接口启动失败：{e}", "warn")
-
     # 按设置自动启动
     if s.get("dlna_auto_start") and s.get("dlna_roots"):
         dlna_start()
-    if s.get("subtitle_auto_start"):
-        sub_start()
     # 媒体库后台首扫（有配置根目录才扫）
     if [r for r in (s.get("library_roots") or []) if r]:
         threading.Thread(target=_library_scan_bg, daemon=True, name="library-scan").start()
-
-    # 启动体检：上次被强杀可能留下 audiocpp 常驻进程（约 3 GB 内存）。
-    # 判据是"它在跑，但字幕服务并不在"——那它就没有主人，是残留。
-    # ⚠ 必须给启动中的字幕服务一个**落定窗口**（评审 F05）：uvicorn 先跑 lifespan 再绑
-    # 端口，模型加载那几十秒里端口是关的，此时 reap 会把服务刚认领的 audiocpp 孤儿杀掉。
-    threading.Thread(target=lambda: reap_orphan_audiocpp(wait_start_sec=180.0),
-                     daemon=True, name="reap-audiocpp").start()
-
-    # AI 识别服务空闲回收：vision_reclaim_idle() 原来定义了却**没人调用**，
-    # 识别服务一旦拉起就永久占着显存（模型 + V-JEPA ≈ 3-4GB），关掉视频也不放。
-    # 60s 轮询一次；服务自己报 idle_sec，超时（默认 10 分钟）就停进程。
-    def _vision_reclaim_loop() -> None:
-        while True:
-            time.sleep(60)
-            try:
-                vision_reclaim_idle()
-            except Exception as e:  # noqa: BLE001
-                print("[vision] 空闲回收异常：", e, flush=True)
-
-    threading.Thread(target=_vision_reclaim_loop, daemon=True,
-                     name="vision-reclaim").start()
 
     if not open_window:
         # 无窗口模式（调试/被外部托管）：保持进程存活
@@ -5371,7 +2512,6 @@ def run(open_window: bool = True) -> None:
             except Exception:
                 pass
         TRAY.stop()
-        sub_stop()
         dlna_stop()
 
 

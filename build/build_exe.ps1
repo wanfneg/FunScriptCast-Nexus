@@ -1,15 +1,20 @@
-﻿# 构建 FunScriptCast-Nexus 单文件 EXE，并组装 artifacts/app/（EXE + ui-legacy + vendor）
+﻿# 构建 FunScriptCast-Nexus 旧 Python 版的单文件 EXE，并组装 artifacts/app/（EXE + ui-legacy + vendor + tools）
 #
 #   powershell -ExecutionPolicy Bypass -File build\build_exe.ps1
 #   powershell -ExecutionPolicy Bypass -File build\build_exe.ps1 -NoBump   # 不递增版本
 #
 # 产物：
-#   artifacts/app\FunScriptCast-Nexus.exe    应用本体（含 pywebview / DLNA 模块）
-#   artifacts/app\ui-legacy\                        前端静态资源（外置，改完即生效）
-#   artifacts/app\vendor\                    DLNA / 字幕服务源码（字幕服务仍用 .venv 跑）
+#   artifacts/app\FunScriptCast-Nexus.exe    应用本体（含 pywebview / DLNA / BLE）
+#   artifacts/app\ui-legacy\                 前端静态资源（外置，改完即生效）
+#   artifacts/app\vendor\                    DLNA / BLE 设备协议 / 媒体探测源码（外置）
+#   artifacts/app\tools\                     托盘图标等随包工具
 #   artifacts/app\start.bat                  备用启动器（源码模式）
+#   artifacts/app\version.json               安装包版本来源
 #
-# 注意：models\ 与 .venv\ 不进产物，运行时按 EXE 所在目录查找。
+# AI 字幕 / 视频 AI 识别 / adb 设备文件同步已剥离：不再打包 vendor\subtitle、vendor\vision、
+# vendor\audiocpp、vendor\llama*、runtime 或 tools\adb，也不再建 models / .venv junction。
+# artifacts/app 是组装出来的运行目录：用户数据 var\data 先暂存到 build\.cache\app-data，
+# 组装完回填（重编不丢设置与 DLNA 数据）。
 
 param([switch]$NoBump)
 
@@ -36,88 +41,62 @@ if (-not $NoBump) {
 
 Write-Host "[2/4] 组装 artifacts/app…" -ForegroundColor Cyan
 $out = Join-Path $root 'artifacts/app'
-# 组装前必须停掉字幕服务：它就从 artifacts/app\vendor\subtitle 运行，
-# 进程不死会导致删除/覆盖不完整，产出残缺目录（2026-09-16 实测踩坑）
-# 端口与宿主/同步工具同源：host_server.py 与 sync_distapp.ps1 都读 FS_SUBTITLE_PORT。
-# 硬编码 8756 时，用户设过该变量就停不到真正的字幕服务，而它整进程持有
-# vendor\subtitle\logs\run_server.log → 删不掉 artifacts/app → 落到下面的覆盖回退分支。
-$subPort = if ($env:FS_SUBTITLE_PORT) { [int]$env:FS_SUBTITLE_PORT } else { 8756 }
-Get-NetTCPConnection -LocalPort $subPort -State Listen -ErrorAction SilentlyContinue |     ForEach-Object { Stop-Process -Id $_.OwningProcess -Force -ErrorAction SilentlyContinue }
-# 应用本体也锁 exe：一并停止（构建完成后由安装/用户重新启动）
-Get-Process -Name 'FunScriptCast-Nexus' -ErrorAction SilentlyContinue |     Stop-Process -Force -ErrorAction SilentlyContinue
-# 有上限轮询确认真的退出（原来只 sleep 2 秒靠蒙）：进程没死透就删不掉 artifacts/app，
-# 一旦落到覆盖分支就可能产出残缺目录，所以这里宁可失败也不带病往下走。
-$deadline = (Get-Date).AddSeconds(30)
-while ((Get-Date) -lt $deadline) {
-    if (-not (Get-NetTCPConnection -LocalPort $subPort -State Listen -ErrorAction SilentlyContinue) -and
-        -not (Get-Process -Name 'FunScriptCast-Nexus' -ErrorAction SilentlyContinue)) { break }
-    Start-Sleep -Milliseconds 500
+# 只停从 artifacts/app 启动的实例：安装版（%LOCALAPPDATA%\Programs\...）可能正在运行，
+# 不应被重编误杀。artifacts/app 里的 EXE 被占用时才需要停进程，否则删除会被锁住。
+$outPrefix = [IO.Path]::GetFullPath($out).TrimEnd('\') + '\'
+function Get-AppProcesses {
+    @(Get-Process -Name 'FunScriptCast-Nexus' -ErrorAction SilentlyContinue | Where-Object {
+        $p = $null
+        try { $p = $_.Path } catch { }
+        $p -and [IO.Path]::GetFullPath($p).StartsWith($outPrefix, [StringComparison]::OrdinalIgnoreCase)
+    })
 }
-$stillListen = Get-NetTCPConnection -LocalPort $subPort -State Listen -ErrorAction SilentlyContinue
-if ($stillListen) {
-    throw ("端口 {0} 仍有进程监听（PID {1}）——字幕服务没停掉，它占着 artifacts/app\vendor\subtitle\logs\run_server.log，" +
-           "artifacts/app 删不干净。先手工结束它再重编。") -f $subPort, (($stillListen.OwningProcess | Select-Object -Unique) -join ',')
+$appProcs = @(Get-AppProcesses)
+if ($appProcs.Count -gt 0) {
+    $appProcs | Stop-Process -Force -ErrorAction SilentlyContinue
+    # 有上限轮询确认真的退出：进程没死透就删不掉 artifacts/app，
+    # 一旦落到覆盖分支就可能产出残缺目录，所以这里宁可失败也不带病往下走。
+    $deadline = (Get-Date).AddSeconds(30)
+    while ((Get-Date) -lt $deadline) {
+        if (@(Get-AppProcesses).Count -eq 0) { break }
+        Start-Sleep -Milliseconds 500
+    }
+    $stillExe = @(Get-AppProcesses)
+    if ($stillExe.Count -gt 0) {
+        throw ("artifacts/app 中的 FunScriptCast-Nexus 进程仍在（PID {0}），它锁着待替换的 EXE，先关掉该程序再重编。") -f (($stillExe.Id) -join ',')
+    }
 }
-$stillExe = Get-Process -Name 'FunScriptCast-Nexus' -ErrorAction SilentlyContinue
-if ($stillExe) {
-    throw ("FunScriptCast-Nexus 进程仍在（PID {0}），它锁着 artifacts/app 里的 EXE，先关掉程序再重编。") -f (($stillExe.Id) -join ',')
-}
-# 运行配置里用户在 UI 填的云端 key 存在 artifacts/app 的 config.json（坑 #12 的根源）。
-# 覆盖 vendor 前先摘出来，组装完再回填——重编不再丢 key。
-$subtitleDst = Join-Path $out 'vendor\subtitle'
-$distCfgPath = Join-Path $subtitleDst 'config.json'
-$preservedKey = ''
-if (Test-Path $distCfgPath) {
-    try { $preservedKey = [string]((Get-Content $distCfgPath -Raw -Encoding UTF8 | ConvertFrom-Json).translate.openai.api_key) } catch { }
-}
-$cleanRemoved = -not (Test-Path $out)   # 目录本来就不存在 = 谈不上"清理失败"
-# R49 起用户数据住 `artifacts/app\var\data\`（配置 / 宿主设置 / DLNA 数据，见
-# vendor\subtitle\user_paths.py）。$out 是**整目录删除**后重建的，不先摘出来就每次重编
-# 清空一遍——比坑 #12 更狠：那次只丢云端 key，这次连 DLNA 共享目录一起没。
-# 用"整目录搬走再搬回"而不是逐文件读字节：这里可能有宿主的 .bak 自保备份与 .tmp，
-# 逐文件搬运会漏掉它们，而漏掉的正是用户的后悔药。
+
+# 用户数据 var\data（设置、DLNA 共享目录等）必须跨重编保留。整目录搬走再搬回，
+# 不逐文件读写：这里可能有宿主的 .bak 备份与 .tmp，逐文件搬运会漏掉它们。
+# 暂存位置 build\.cache\app-data 在 .gitignore 中；恢复时先建目标父目录，
+# 否则 Move-Item 会因 artifacts/app\var 不存在而报错（旧脚本漏建父目录的坑）。
 $dataStash = Join-Path $root 'build\.cache\app-data'
 $distDataDir = Join-Path $out 'var\data'
-# 上一次重编中途失败会留下暂存（此时 artifacts/app\var\data 不在原位）：先回填，别让数据卡在暂存里
-if ((Test-Path $dataStash) -and -not (Test-Path $distDataDir)) {
-    New-Item -ItemType Directory -Path $out -Force | Out-Null
-    Move-Item $dataStash $distDataDir -Force
-    Write-Host "  发现上次重编遗留的数据暂存，已先回填 artifacts/app\var\data" -ForegroundColor Yellow
+$cleanRemoved = -not (Test-Path $out)   # 目录本来就不存在 = 谈不上"清理失败"
+if (Test-Path $dataStash) {
+    if (-not (Test-Path $distDataDir)) {
+        New-Item -ItemType Directory -Path (Split-Path $distDataDir -Parent) -Force | Out-Null
+        Move-Item $dataStash $distDataDir -Force
+        Write-Host "  发现上次重编遗留的数据暂存，已先回填 artifacts/app\var\data" -ForegroundColor Yellow
+    } else {
+        # 两边都在：当前 artifacts/app 的更新，旧暂存视为残留清理掉
+        Remove-Item $dataStash -Recurse -Force -ErrorAction SilentlyContinue
+        Write-Host "  已丢弃过期的数据暂存（artifacts/app\var\data 仍是最新）" -ForegroundColor DarkGray
+    }
 }
 $stashedData = $false
 if (Test-Path $distDataDir) {
+    New-Item -ItemType Directory -Path (Split-Path $dataStash -Parent) -Force | Out-Null
     Remove-Item $dataStash -Recurse -Force -ErrorAction SilentlyContinue
     Move-Item $distDataDir $dataStash -Force
     $stashedData = $true
     $nData = (Get-ChildItem $dataStash -Recurse -File -Force | Measure-Object).Count
     Write-Host "  已摘出 artifacts/app\var\data（运行数据 $nData 个文件），组装完回填" -ForegroundColor DarkGray
 }
-# artifacts/app\vendor\llama（llama.cpp + CUDA，约 1.1 GB）与 data 同理：它不进安装包
-# （v1.0.18 起改为界面内下载），但**日常重编的 artifacts/app 就是用户的运行实例**——
-# 不摘出来，每次重编都会吃掉它；下一次字幕服务启动时"找不到 llama-server.exe"，
-# 本地翻译静默失效（预热只打一行日志，界面上毫无感知，R55 实测踩中）。
-$llamaStash = Join-Path $root 'build\.cache\app-llama'
-$distLlamaDir = Join-Path $out 'vendor\llama'
-if ((Test-Path $llamaStash) -and -not (Test-Path $distLlamaDir)) {
-    # ⚠ Move-Item 的**目标父目录必须存在**，否则报"未能找到路径中的某个部分"并以
-    # $ErrorActionPreference='Stop' 终止整个构建（评审 F29）。触发路径正是本脚本自己
-    # 给的恢复指引："删掉 artifacts/app 后重跑"——删掉之后 $out\vendor 不存在，而上面 data
-    # 的回填只建了 $out 根目录 ⇒ 每次重跑都死在这一行，得手工建 vendor 才能解锁。
-    New-Item -ItemType Directory -Path (Split-Path $distLlamaDir -Parent) -Force | Out-Null
-    Move-Item $llamaStash $distLlamaDir -Force
-    Write-Host "  发现上次重编遗留的 llama 暂存，已先回填 artifacts/app\vendor\llama" -ForegroundColor Yellow
-}
-$stashedLlama = $false
-if (Test-Path $distLlamaDir) {
-    Remove-Item $llamaStash -Recurse -Force -ErrorAction SilentlyContinue
-    Move-Item $distLlamaDir $llamaStash -Force
-    $stashedLlama = $true
-    Write-Host "  已摘出 artifacts/app\vendor\llama（本地翻译运行时），组装完回填" -ForegroundColor DarkGray
-}
 if (Test-Path $out) {
-    # 先摘除 junction（只删链接点本身）。PS5.1 的 Remove-Item -Recurse 会**跟随
-    # junction 递归删除目标内容**（PowerShell#621）：artifacts/app 里的 models/.venv
-    # 是指向仓库真身的链接，直接递归删 = 删掉 8GB 模型 / 整个 .venv。
+    # 先摘除顶层链接点（只删链接本身）。旧版 artifacts/app 里曾有 models / .venv junction；
+    # PS5.1 的 Remove-Item -Recurse 会跟随 junction 递归删除仓库真身（PowerShell#621）。
     Get-ChildItem $out -Force -Directory -ErrorAction SilentlyContinue |
         Where-Object { $_.LinkType } |
         ForEach-Object {
@@ -142,8 +121,8 @@ foreach ($d in 'ui-legacy', 'vendor', 'tools') {
     } else {
         # 回退分支**只能复制内容，不能复制目录本身**：目标目录已存在时
         # `Copy-Item <源目录> <已存在目录> -Recurse` 是"放进容器"语义，会造出
-        # vendor\vendor\subtitle 这种嵌套（PS5.1 已用 -WhatIf 实证），而删了一半的
-        # vendor\subtitle 又缺文件——EXE 跑到旧代码或找不到自己的 vendor。
+        # vendor\vendor\... 这种嵌套（PS5.1 已用 -WhatIf 实证），而删了一半的
+        # vendor 又缺文件——EXE 会跑到旧代码或找不到自己的 vendor。
         # 用 Get-ChildItem -Force 逐项复制（通配符 '*' 漏隐藏文件）。
         if (-not (Test-Path $dstDir)) { New-Item -ItemType Directory -Path $dstDir -Force | Out-Null }
         Get-ChildItem -LiteralPath $srcDir -Force | ForEach-Object {
@@ -159,75 +138,33 @@ foreach ($f in 'version.json', 'start.bat', 'README.md') {
     Copy-Item (Join-Path $root $f) $out -Force
 }
 
-# 本地翻译运行时（llama.cpp + CUDA 库，约 1.1GB）不进产物：改为「识别与翻译」卡
-# 的一键下载项（host_server MODELS_CATALOG → llama-runtime）。设备同步脚本
-# tools\fetch_llama.ps1 仍是构建机侧的安装方式。
-$distLlama = Join-Path $out 'vendor\llama'
-if (Test-Path $distLlama) {
-    Remove-Item $distLlama -Recurse -Force -ErrorAction SilentlyContinue
-    Write-Host "  已剔除 vendor\llama（改为界面内下载，安装包瘦身约 300MB）" -ForegroundColor DarkGray
+# tools 里只有仓库跟踪的脚本/图标需要进产物：.lucide-cache 是本机生成器缓存；
+# 若旧工作区还残留 wheels/（已废弃的离线轮子），也不应随包分发。
+foreach ($drop in 'tools\.lucide-cache', 'tools\wheels') {
+    $dropPath = Join-Path $out $drop
+    if (Test-Path $dropPath) { Remove-Item $dropPath -Recurse -Force -ErrorAction SilentlyContinue }
 }
-
-# AI 识别模块的运行缓存（转码产物 + latent）**绝不能进安装包**：
-# 一次测试就能在 vendor\vision\cache 留下上百 MB 的 480p 转码文件与 .lat.bin，
-# 它们是按视频路径散落的临时数据，拷到别的机器毫无用处（且随包体积暴涨）。
-# 权重 weights\（17MB）必须保留——那是模型本体。
-$visCache = Join-Path $out 'vendor\vision\cache'
-if (Test-Path $visCache) {
-    Remove-Item $visCache -Recurse -Force -ErrorAction SilentlyContinue
-    Write-Host "  已剔除 vendor\vision\cache（识别缓存，运行时自动重建）" -ForegroundColor DarkGray
-}
-Get-ChildItem (Join-Path $out 'vendor\vision') -Recurse -Force -File -ErrorAction SilentlyContinue |
-    Where-Object { $_.Extension -in '.lat', '.bin' -and $_.Name -like '*.lat.bin' } |
-    Remove-Item -Force -ErrorAction SilentlyContinue
 
 # 清理不该进产物/安装包的东西：运行日志、__pycache__（仓库里可能残存，Copy 不看 .gitignore）
-Get-ChildItem (Join-Path $out 'vendor'), (Join-Path $out 'ui-legacy'), (Join-Path $out 'tools') -Recurse -Force -ErrorAction SilentlyContinue |
-    Where-Object { -not $_.PSIsContainer -and $_.Name -like '*.log' } |
-    Remove-Item -Force -ErrorAction SilentlyContinue
+foreach ($d in 'vendor', 'ui-legacy', 'tools') {
+    $scanDir = Join-Path $out $d
+    if (Test-Path $scanDir) {
+        Get-ChildItem $scanDir -Recurse -Force -File -ErrorAction SilentlyContinue |
+            Where-Object { $_.Name -like '*.log' } |
+            Remove-Item -Force -ErrorAction SilentlyContinue
+    }
+}
 Get-ChildItem $out -Recurse -Force -Directory -Filter '__pycache__' -ErrorAction SilentlyContinue |
     Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
 
-# 重建 models/.venv junction（坑 #6 的脚本级修复）：此前重编会删掉链接、
-# 收尾只打印一句"记得复制"，忘了就是"重编后 ASR 找不到模型"。
-foreach ($name in 'models', '.venv') {
-    $srcP = Join-Path $root $name
-    $dstP = Join-Path $out $name
-    if ((Test-Path $srcP) -and -not (Test-Path $dstP)) {
-        cmd /c mklink "/J" "$dstP" "$srcP" | Out-Null
-        if (Test-Path $dstP) { Write-Host "  已重建 junction $name → $srcP" -ForegroundColor DarkGray }
-    }
-}
-
-# 回填 artifacts/app\var\data（见上面"摘出"处的说明：用户的配置 / 设置 / DLNA 数据）
+# 回填 artifacts/app\var\data（见上面"摘出"处：设置、DLNA 数据等）。
+# 新组装的 out 没有 var 目录，必须补建父目录，否则 Move-Item 找不到路径。
 if ($stashedData) {
     $distDataDir = Join-Path $out 'var\data'
     if (Test-Path $distDataDir) { Remove-Item $distDataDir -Recurse -Force -ErrorAction SilentlyContinue }
+    New-Item -ItemType Directory -Path (Split-Path $distDataDir -Parent) -Force | Out-Null
     Move-Item $dataStash $distDataDir -Force
-    Write-Host "  已把 artifacts/app\var\data 回填（用户的配置 / 设置 / DLNA 数据）" -ForegroundColor DarkGray
-}
-# 回填 artifacts/app\vendor\llama（本地翻译运行时，见"摘出"处的说明）
-if ($stashedLlama) {
-    $distLlamaDir = Join-Path $out 'vendor\llama'
-    if (Test-Path $distLlamaDir) { Remove-Item $distLlamaDir -Recurse -Force -ErrorAction SilentlyContinue }
-    Move-Item $llamaStash $distLlamaDir -Force
-    Write-Host "  已把 artifacts/app\vendor\llama 回填（本地翻译运行时）" -ForegroundColor DarkGray
-}
-
-# 回填用户 key（坑 #12 就此关闭）。注意 PS5.1 的 UTF8 必须无 BOM——
-# Python 端 read_text(encoding='utf-8') 遇到 BOM 会直接 JSON 解析失败。
-if ($preservedKey -and (Test-Path $distCfgPath)) {
-    try {
-        $cfg = Get-Content $distCfgPath -Raw -Encoding UTF8 | ConvertFrom-Json
-        if (-not [string]$cfg.translate.openai.api_key) {
-            $cfg.translate.openai.api_key = $preservedKey
-            [IO.File]::WriteAllText($distCfgPath, ($cfg | ConvertTo-Json -Depth 24),
-                (New-Object System.Text.UTF8Encoding($false)))
-            Write-Host "  已把 artifacts/app 原有的云端 key 回填到新配置" -ForegroundColor DarkGray
-        }
-    } catch {
-        Write-Host "  key 回填失败（$($_.Exception.Message)），请到界面重新填一次" -ForegroundColor Yellow
-    }
+    Write-Host "  已把 artifacts/app\var\data 回填（设置、DLNA 等用户数据）" -ForegroundColor DarkGray
 }
 
 Write-Host "[3/4] 清理临时目录…" -ForegroundColor Cyan
@@ -236,14 +173,14 @@ Remove-Item (Join-Path $root 'dist') -Recurse -Force -ErrorAction SilentlyContin
 
 Write-Host "[4/4] 完成。" -ForegroundColor Green
 Get-ChildItem $out | Select-Object Name, @{n='Size';e={ if($_.PSIsContainer){''}else{"{0:N1} MB" -f ($_.Length/1MB)} }} | Format-Table -AutoSize
-Write-Host "把 .venv 和 models 复制到 $out 即可独立运行（字幕服务需要）。" -ForegroundColor Yellow
+Write-Host "产物 = 自包含 EXE + 外置 ui-legacy\、vendor\、tools\；不再需要 .venv / models。" -ForegroundColor Yellow
 
 # 回退分支（原地覆盖）**不能宣称成功**：旧代码只打一行黄字然后照旧打印"[4/4] 完成"
 # 并 exit 0，artifacts/app 里的旧文件残留/半删状态会被 build_installer 当正常产物打包。
 # build_installer 只看退出码，所以这里必须以非零码收尾把它拦下。
 if (-not $cleanRemoved) {
-    Write-Host "[!] 未能清理 artifacts/app：本次是原地覆盖写入，仓库已删除的旧文件仍残留在产物里，产物可能不完整。" -ForegroundColor Red
+    Write-Host "[!] 未能清理 artifacts/app：本次是原地覆盖写入，旧版三模块等已删除文件仍残留在产物里，产物可能不完整。" -ForegroundColor Red
     Write-Host "    已以非零退出码结束（安装包构建会被拦下）。请关掉占用 artifacts/app 的进程后重跑：" -ForegroundColor Red
-    Write-Host "    llama-server / 资源管理器预览 / 杀软扫描 / 终端的当前目录停在 artifacts/app 内。" -ForegroundColor Red
+    Write-Host "    例如从 artifacts/app 启动的 FunScriptCast-Nexus / 资源管理器预览 / 杀软扫描 / 终端的当前目录停在 artifacts/app 内。" -ForegroundColor Red
     exit 3
 }

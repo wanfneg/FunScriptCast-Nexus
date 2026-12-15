@@ -1,103 +1,102 @@
 # 第三方组件与许可声明（THIRD-PARTY-NOTICES）
 
-> 本文件是 FunScriptCast-Nexus 的开源组件台账（SBOM），也是本项目开源许可合规结论的自包含权威记录（源自 R69 轮开源许可合规审查；整改与移除结论完整保留于下文各表，不依赖外部文档）。
-> 分发形态：安装包含 宿主 exe / embeddable Python runtime / ui / vendor / tools；
-> **模型权重不进安装包**，由用户在界面内自行下载（setup.iss 明确不碰 models\）。
-> **R118（2026-10-02）整体复核**：补记 libmpv / audio.cpp / bleak 相关组件；runtime 包清单
-> 按实际发行版重扫（51 个发行包）；再清理一次 zhconv（R69 的移除曾被构建脚本回装，见下）；
-> libmpv 由 GPL 构建换为 **LGPL 变体**（当日用户拍板，见第 1 节）。
+> 本文件是 **当前 Rust 产品**（`build/build_rust.ps1` + `build/installer/nexus-rust.iss`）的随包组件与 Cargo 依赖许可台账，2026-12-15 按剥离后的实际分发内容重写。
+> 2026-12-15 起已移除 AI 字幕、视频 AI 识别（视觉）与 adb 设备文件同步；旧版 Python runtime 包清单、AI 模型/运行时下载项、字幕参考项目台账不再适用，已从本文件删除。历史快照见 `docs/交接文档-Rust版-2026-10-22.md` 等存档。
+> 本项目自身代码以 **MIT** 发布，见仓库根 `LICENSE`（Copyright (c) 2026 wanfneg）。
 
-## 1. 随安装包分发的组件
+## 1. 当前 Rust 安装包随包内容
 
-| 组件 | 许可证 | 版权/来源 | 许可文本位置 | 整改记录 |
-|---|---|---|---|---|
-| Python 3.10 embeddable runtime | PSF-2.0 | Python Software Foundation | `runtime\LICENSE.txt`（随包 ✓） | 无 |
-| tools/adb（adb.exe、AdbWinApi.dll、AdbWinUsbApi.dll） | Apache-2.0 | The Android Open Source Project | `tools\adb\LICENSE.txt` + `NOTICE` | ✅ 已补 |
-| vendor/llama（llama.cpp 运行时：llama-server.exe、ggml/cublas 等 DLL） | MIT | (c) 2023 Georgi Gerganov 及贡献者 | `vendor\llama\LICENSE-llama.cpp`（✅ 已补）；`LICENSE-LLVM-OpenMP`（原有 ✓） | ✅ 已补 |
-| NVIDIA CUDA 运行库（vendor/llama 及识别 GPU 运行时下载包内的 cublas64_12.dll、cublasLt64_12.dll、cudart64_12.dll、cufft64_11.dll） | NVIDIA CUDA Toolkit 补充许可（可再分发） | NVIDIA Corporation | 随 NVIDIA CUDA Toolkit 分发的再分发组件，完整条款以 https://docs.nvidia.com/cuda/eula/ 为准 | ✅ R96 补记（此前 cublas 等 DLL 混在 llama.cpp MIT 行下，不准确） |
-| ui-legacy/fonts/Inter | SIL OFL-1.1 | The Inter Project Authors (rsms) | `ui-legacy\fonts\LICENSE-Inter-OFL.txt` | ✅ 已补 |
-| ui-legacy/fonts/JetBrains Mono | SIL OFL-1.1 | The JetBrains Mono Project Authors | `ui-legacy\fonts\LICENSE-JetBrainsMono-OFL.txt` | ✅ 已补 |
-| ui-legacy/fonts/Space Grotesk | SIL OFL-1.1 | The Space Grotesk Project Authors | `ui-legacy\fonts\LICENSE-SpaceGrotesk-OFL.txt` | ✅ 已补 |
-| ui 图标（index.html 内联 SVG sprite） | ISC | (c) 2026 Lucide Icons and Contributors | `ui-legacy\LICENSE-Lucide-ISC.txt`；生成脚本 `tools\gen_lucide_sprite.py` 逐字取自官方 svg | ✅ 已补 |
-| vendor/mpv（libmpv-2.dll，桌面播放器运行时，约 96MB） | **LGPL-2.1+**（zhongfly/mpv-winbuild 的 `mpv-dev-lgpl-x86_64` 变体，`-Dgpl=false` 构建） | mpv 项目及贡献者；构建方 zhongfly/mpv-winbuild | `vendor\mpv\LICENSE.LGPL-2.1.txt`（适用）+ `LICENSE.GPL-2.0.txt`（保留备查）+ `mpv-Copyright.txt` | ✅ R118：补记时发现初版取的是 GPL 变体，当日换 lgpl 并落盘文本（下次打包随包） |
-| vendor/audiocpp（audio.cpp CPU 运行时，随包内置；gpu\ 变体不随包） | Apache-2.0 | ShugoAI LLC | `vendor\audiocpp\LICENSE`（随包 ✓） | 无 |
-| 宿主 exe 打包器：PyInstaller | GPL-2.0-or-later **含运行时例外** | PyInstaller 贡献者 | 例外条款允许以任意许可分发打出的 exe；完整文本以 https://pyinstaller.org/en/stable/license.html 为准 | 无（例外覆盖） |
-| WebView2 Runtime | Microsoft 免费可再分发组件 | Microsoft | 系统组件，按 Microsoft 重新分发条款 | 无 |
-| 安装器：Inno Setup | Inno Setup License（免费，允许再分发） | Jordan Russell / Martijn Laan | 安装器构建工具，不在安装产物内 | 无 |
+`nexus-rust.iss` 的 `[Files]` 只装六类文件：宿主 exe、`ffmpeg.exe`、`ffprobe.exe`、`version.json`、`README.md`、`ui-legacy/*`。没有模型、Python 运行时、AI/视觉/翻译运行时、adb 或 libmpv。
 
-### runtime 内 Python 包（R118 按实际发行重扫，51 个）
-
-```
-annotated_doc==0.0.5(MIT) annotated_types==0.8.0(MIT) anyio==4.15.1(MIT)
-async_timeout==5.0.1(Apache 2) av==17.1.0(BSD-3-Clause) bleak==3.0.2(MIT)
-certifi==2026.7.22(MPL-2.0) click==8.5.0(BSD-3-Clause) colorama==0.4.6(BSD)
-coloredlogs==15.0.1(MIT) ctranslate2==4.8.2(MIT) exceptiongroup==1.3.1(MIT)
-fastapi==0.142.2(MIT) faster_whisper==1.2.1(MIT) filelock==4.0.9(MIT)
-flatbuffers==25.12.19(Apache 2.0) fsspec==2026.9.0(BSD-3-Clause) h11==0.16.0(MIT)
-hf_xet==1.6.0(Apache-2.0) httpcore==1.0.9(BSD-3-Clause) httpx==0.28.1(BSD-3-Clause)
-huggingface_hub==1.33.0(Apache-2.0) humanfriendly==10.0(MIT) idna==3.20(BSD-3-Clause)
-mpmath==1.3.0(BSD) numpy==2.2.6(BSD-3)
-onnxruntime==1.23.2(MIT) opentelemetry_api==1.45.0(Apache-2.0)
-packaging==26.3(Apache-2.0 OR BSD-2-Clause) protobuf==7.36.2(3-Clause BSD)
-pydantic==2.13.5(MIT) pydantic_core==2.46.5(MIT) pyreadline3==3.5.6(BSD) pyyaml==6.0.3(MIT)
-starlette==1.7.0(BSD-3-Clause) sympy==1.14.0(BSD) tokenizers==0.23.2(Apache Software)
-tomli==2.4.1(MIT) tqdm==4.70.1(MPL-2.0 AND MIT) typing_extensions==4.16.0(PSF-2.0)
-typing_inspection==0.4.4(MIT) uvicorn==0.54.0(BSD-3-Clause) winrt_runtime==3.2.1(MIT)
-winrt_windows_devices_bluetooth==3.2.1(MIT)
-winrt_windows_devices_bluetooth_advertisement==3.2.1(MIT)
-winrt_windows_devices_bluetooth_genericattributeprofile==3.2.1(MIT)
-winrt_windows_devices_enumeration==3.2.1(MIT) winrt_windows_devices_radios==3.2.1(MIT)
-winrt_windows_foundation==3.2.1(MIT) winrt_windows_foundation_collections==3.2.1(MIT)
-winrt_windows_storage_streams==3.2.1(MIT)
-```
-（括号内为上游 dist-info 声明的许可证。）
-
-### R69 移除记录（合规整改）
-
-| 包 | 许可证 | 移除原因 | 功能影响 |
+| 组件 | 许可证 | 版权 / 来源 | 许可文本位置 |
 |---|---|---|---|
-| zhconv 1.4.3 | **GPLv2+** | GPL 组件进入闭源安装包且被自有代码 import | 无——`free_translators._to_hans` 自带 ImportError 降级，免费兜底翻译默认关闭 |
-| av 17.1.0（含 av.libs 的 FFmpeg LGPL DLL 约 15 个） | LGPL-2.1+（PyAV 官方 wheel 构建） | 代码零引用（R58 删 PyTorch 引擎后的遗留） | 无 |
-| faster-whisper / ctranslate2 / onnxruntime / tokenizers / sympy / mpmath / flatbuffers / coloredlogs / humanfriendly | 均宽松许可 | R58 后死依赖，纯瘦身（合计约 170MB） | 无 |
+| FunScriptCast-Nexus 宿主 exe、`ui-legacy/` 自有代码与素材 | MIT | Copyright (c) 2026 wanfneg（仓库根 `LICENSE`） | 仓库根 `LICENSE` |
+| `ffmpeg.exe`、`ffprobe.exe`（媒体库时长/缩略图必需，随包） | **GPLv3**（本机实测为 `ffmpeg 9.0-full_build-www.gyan.dev`，configure 含 `--enable-gpl --enable-version3`） | FFmpeg 项目与贡献者；构建包由 gyan.dev 提供 | **未随安装包附带 ffmpeg 的许可文本或源码获取说明**，见下方“合规待办” |
+| Inter 字体（`ui-legacy/fonts/inter-*.woff2`） | SIL OFL-1.1 | Copyright (c) 2016 The Inter Project Authors | `ui-legacy/fonts/LICENSE-Inter-OFL.txt`（随包） |
+| JetBrains Mono 字体（`ui-legacy/fonts/jetbrains-mono-*.woff2`） | SIL OFL-1.1 | Copyright 2020 The JetBrains Mono Project Authors | `ui-legacy/fonts/LICENSE-JetBrainsMono-OFL.txt`（随包） |
+| Space Grotesk 字体（`ui-legacy/fonts/space-grotesk-*.woff2`） | SIL OFL-1.1 | Copyright 2020 The Space Grotesk Project Authors | `ui-legacy/fonts/LICENSE-SpaceGrotesk-OFL.txt`（随包） |
+| 界面图标（`index.html` 内联 Lucide SVG sprite） | ISC | Copyright (c) 2026 Lucide Icons and Contributors；由 `tools/gen_lucide_sprite.py` 生成 | `ui-legacy/LICENSE-Lucide-ISC.txt`（随包） |
+| WebView2 Runtime | Microsoft 软件许可（系统组件，**不随本安装包分发**） | Microsoft | 由 Windows/用户安装的 Edge WebView2 Runtime 提供；安装器不打包 |
+| 安装器构建工具：Inno Setup 6 | Inno Setup License（允许免费分发其生成的安装包） | Jordan Russell / Martijn Laan | 构建期工具，不进入安装目录；许可见 Inno Setup 安装目录 `license.txt` |
 
-> **R118（2026-10-02）复核**：
-> **zhconv 曾被 R69 移除、后被构建脚本装回**——`make_runtime.ps1` 的安装清单当时未同步，
-> 此后每次重建 runtime 都把它装回（以 `egg-info` 形式落盘，易被 dist-info 口径的清单扫描
-> 漏掉，R118 实测发现其仍在发行包内）。已修正：构建脚本不再安装、冒烟表达式同步删除，
-> `artifacts/app` 构建产物与已装机 runtime 均已删除该包（降级路径 `free_translators._to_hans`
-> 保留，ImportError 时原样返回，免费兜底默认关闭）。
-> **av 与 faster-whisper 依赖链**在耳语兜底保留后随包：faster-whisper 1.2.1
-> （`whisper_fallback.py` 懒加载）→ ctranslate2 / onnxruntime / tokenizers / av 17.1.0
-> （含 av.libs 的 FFmpeg 运行库，约 15 个 DLL）/ sympy / mpmath / flatbuffers /
-> coloredlogs / humanfriendly；许可均宽松（av 包 BSD-3-Clause，捆绑 FFmpeg DLL 随
-> PyAV 官方 wheel 构建）。gpu 版识别运行时的加速库不在包内（界面内下载）。
+### 合规待办（发布前须补齐，属构建/安装器范畴，本文只登记）
 
-## 2. 运行时由用户下载的组件（非本程序分发）
+- **ffmpeg/ffprobe 是 GPLv3 构建**：`build_rust.ps1` 直接复制构建机 PATH 中的 gyan.dev full build。对外分发安装包时，须随附 GPLv3 许可文本、提供对应源码获取方式（或书面要约），并确保分发的二进制与许可要求一致。当前 `nexus-rust.iss` 只复制 exe，**未包含任何 ffmpeg 许可/来源说明**。
+- 当前安装器也未把仓库根 `LICENSE` 复制进安装目录；安装后的 `README.md` 中的 `LICENSE` 链接指向仓库相对路径。
 
-| 组件 | 许可证 | 下载源 |
+### Rust / Cargo 依赖
+
+当前 workspace 解析（2026-12-15，`cargo metadata --format-version 1 --offline --filter-platform x86_64-pc-windows-msvc --features nexus-host/ble`）共 224 个包：5 个 workspace 自有 crate（MIT，见 `rust/Cargo.toml` 的 `[workspace.package] license = "MIT"`）+ **219 个第三方 Cargo 包**。完整锁定版本见 `rust/Cargo.lock`；各包来源与许可声明可通过以下命令复核：
+
+```powershell
+cd rust
+cargo metadata --format-version 1 --offline --filter-platform x86_64-pc-windows-msvc --features nexus-host/ble
+```
+
+219 个第三方包在各自 `Cargo.toml` 中声明的许可分布（`license` / `license.expression` 字段；不含需逐包阅读 LICENSE 文本才能确认的细节）：
+
+| 声明的许可证 | 包数 |
+|---|---:|
+| MIT OR Apache-2.0 | 116 |
+| MIT | 42 |
+| Unicode-3.0 | 18 |
+| Apache-2.0 OR MIT | 13 |
+| Unlicense OR MIT | 3 |
+| Apache-2.0 | 2 |
+| Apache-2.0 OR ISC OR MIT | 2 |
+| BSD-3-Clause OR Apache-2.0 | 2 |
+| ISC | 2 |
+| MIT OR Apache-2.0 OR Zlib | 2 |
+| MIT OR Zlib OR Apache-2.0 | 2 |
+| MIT/Apache-2.0 | 2 |
+| Zlib OR Apache-2.0 OR MIT | 2 |
+| (MIT OR Apache-2.0) AND Unicode-3.0 | 1 |
+| 0BSD OR MIT OR Apache-2.0 | 1 |
+| Apache-2.0 AND ISC | 1 |
+| Apache-2.0 AND MIT | 1 |
+| Apache-2.0 OR BSL-1.0 | 1 |
+| BSD-3-Clause | 1 |
+| CC0-1.0 OR MIT-0 OR Apache-2.0 | 1 |
+| CDLA-Permissive-2.0 | 1 |
+| MIT AND BSD-3-Clause | 1 |
+| MIT/Apache-2.0/BSD-3-Clause | 1 |
+| Zlib | 1 |
+| **合计** | **219** |
+
+说明：
+
+- 上表仅为元数据声明汇总，未发现 GPL/AGPL 类声明，但不代替逐包核验；正式对外发布前应按锁定的 Cargo.lock 保存相应 LICENSE/NOTICE 文本。
+- 关键直接依赖（2026-12-15 快照）：`axum`、`tokio`、`tokio-util`、`serde` / `serde_json`、`tower-http`、`tracing` / `tracing-subscriber`、`anyhow`、`reqwest`（rustls）、`image`、`open`、`rfd`、`wry`、`tao`、`tray-icon`、`muda`、`raw-window-handle`、`windows`、`nexus-device/dlna/library`；BLE 依赖 `btleplug`（MIT/Apache-2.0/BSD-3-Clause）；构建期 `winresource`；测试期 `tower`。
+- `cargo metadata` 默认不过滤平台时会解析非 Windows 的可选依赖，数量会不同；本表口径是 Windows x64 + `nexus-host/ble`。
+
+## 2. 已移除、不再随包或由本程序提供的组件（2026-12-15）
+
+以下旧记录对应的代码、模型、运行时与下载入口均已剥离；若收到旧版本安装包，其组件以旧版随附的许可文本为准。
+
+| 旧组件 | 旧许可（仅历史） | 处置 |
 |---|---|---|
-| Qwen3-ASR-0.6B / 1.7B（识别模型） | Apache-2.0 | ModelScope: Qwen/Qwen3-ASR-* |
-| Sakura-7B / 1.5B GGUF（日译模型） | Apache-2.0（以模型卡为准） | HF 镜像/第三方量化仓（catalog 内直链） |
-| Hy-MT2-7B / 1.8B GGUF（英译模型） | **腾讯混元社区许可（非 OSI 自定义许可）**，≤1亿 MAU 免费商用 | ModelScope: Tencent-Hunyuan/Hy-MT2-*-GGUF |
-| llama-runtime-windows.zip | MIT（llama.cpp） | 本仓库 GitHub Releases（zip 已含 MIT + LLVM-OpenMP 许可文本） |
-| silero VAD | MIT | 随 audiocpp 运行时的 assets 分发 |
-| audio.cpp GPU 运行时（audiocpp-runtime-windows-cuda.zip，约 1.1GB） | Apache-2.0（ShugoAI LLC） | 本仓库 GitHub Releases 直链（界面内一键下载） |
+| AI 字幕模块及其翻译/ASR 依赖（`vendor/subtitle`、`vendor/audiocpp`、`vendor/llama*`、`models/` 的 Qwen3-ASR / Sakura / Hy-MT2 等） | 各自原许可（如 llama.cpp MIT、audio.cpp Apache-2.0；模型许可以模型卡为准） | 代码与模型已从仓库/安装包移除，不再提供下载；旧模型如残留 `models\` 可手动删除 |
+| 视频 AI 识别（`vendor/vision`、ORT/DirectML、GoblinTrain/JEPA 权重） | 各自原许可 | 已移除，不再随包或运行 |
+| adb 设备文件同步（`tools/adb`、`vendor/dlna` 的同步模块） | Apache-2.0（adb） | 已移除；BLE 脚本播放同步保留（`nexus-device` 等，自有代码） |
+| 旧 Rust 安装器的 Python embeddable runtime 及 51 个 Python 包清单、R69/R118 字幕相关记录 | PSF-2.0 及各包许可（历史） | 当前 Rust 安装包不含 Python；相关清单不再适用 |
+| 字幕参考项目台账（realtime-subtitle、VideoCaptioner、sub-title 等） | 各自原许可（历史） | 随字幕模块移除，不再列册 |
 
-⚠️ 若分发形态从"引导用户自行下载"改为"打包进安装介质"，需重新评估（尤其混元社区许可）。
+## 3. 旧 Python 兼容构建（仅历史对照，不是当前发布物）
 
-## 3. 参考项目台账（未复制代码；仅思路/实现参考）
+仓库仍保留精简后的旧 Python 宿主与旧打包链（`build/build_installer.ps1` → `build/build_exe.ps1` / `nexus.spec` → `setup.iss`），不用于当前对外安装包，也**不是**本文件第 1 节 SBOM 的覆盖对象。若重建或分发该兼容包，须按实际 PyInstaller 产物重新核对并补全：
 
-| 项目 | 许可证 | 参考程度 | 涉及文件 |
-|---|---|---|---|
-| realtime-subtitle（Vanyoo） | MIT | **参考实现逻辑**（切句规则 A/B 复现）与**参考思路**（context carryover、两级端点、partial 渐进出字、回显判据）；时间轴状态机/VAD 裁决/段-组对齐为本项目自有实现 | tests/whisper_scheme.py（注明出处）、hybrid_segmenter.py、server_app.py、audiocpp_backend.py、text_filters.py |
-| VideoCaptioner（WEIFENG2333） | **GPL-3.0** | **仅参考思路**（批量 JSON 翻译 + 键校验纠错 + 免费兜底的模式）。零代码搬运，实现为独立编写（中文式 JSON 归一化、历史最好一轮、熔断/预算等均为本项目实测自有）→ 不构成 GPL 衍生 | translate_engine.py、free_translators.py（均只注明"思路参考"） |
-| sub-title（chenzhaoxuan0） | MIT | 借鉴 RMS 静音切分思路（测试工具） | tests/stream_to_json.py |
-| auto-caption | MIT | 架构调研，无可搬点 | 无代码涉及 |
-| LiveSubtitles | GPL-2.0 | 纯架构调研（C++/Qt 项目，无代码路径交叉）；思想/架构不受版权保护 | 无代码涉及 |
+- Python 3.10.0 运行时（PyInstaller 打进 EXE，PSF-2.0）；PyInstaller 6.22.2（GPL-2.0-or-later，含允许分发所生成程序的运行时例外）；
+- 实际被收集进 EXE 的第三方 Python 包（例如 `pywebview` 6.2.1 BSD-3-Clause、`bottle` 0.13.4 MIT，以及 `bleak`、`winrt-*`、`pythonnet` / `clr_loader` 等，许可以各自 dist-info 为准）；
+- `vendor/mpv/libmpv-2.dll`（旧 Python 媒体库探测用；**LGPL-2.1+**，zhongfly/mpv-winbuild 的 `mpv-dev-lgpl` 变体；许可文本见 `vendor/mpv/LICENSE.LGPL-2.1.txt`、`LICENSE.GPL-2.0.txt`、`mpv-Copyright.txt`）——旧 `setup.iss` 仍会分发它，Rust 产品不分发也不依赖；
+- `ui-legacy/` 字体（OFL-1.1）与 Lucide 图标（ISC）同第 1 节；
+- `build/nexus.spec` 仍使用 `tools/icon.ico` 与 `build/_pyi_patch.py`（仅旧 Python 3.10 打包兼容补丁）。
+
+旧 Python 宿主自身的 `vendor/dlna`、`vendor/device`、`vendor/player` 源码随仓库保留，其许可按各目录说明/上游为准。
 
 ## 4. 维护说明
 
-- 新增第三方依赖/素材时：本表加一行 + 许可文本落盘到对应目录。
-- runtime 包清单变更时更新第 1 节（可用 `runtime\python.exe -c "from importlib.metadata import distributions; ..."` 重新生成）。
-- 目录内已随附的许可证文本一律**逐字取自上游官方文件**（OFL/Apache/ISC 均从上游仓库 raw 文件拷贝），不要手抄改写。
-- 下载列表 UI 标签刻意不标许可证（保持界面素净），许可证信息以本文件为准。
+- 新增随包第三方组件或素材：在本文件第 1 节加一行，把许可文本落到对应目录，并确认 `build_rust.ps1` / `nexus-rust.iss` 会随包复制；更新 [文档地图](文档地图.md)。
+- 升级 Cargo 依赖后重新运行上面的 `cargo metadata` 命令，更新 219 等计数与分布；不要手抄猜数。
+- ffmpeg/ffprobe 从构建机 PATH 复制，版本与构建配置可能随机器变化：发版前用 `ffmpeg -version`、`ffprobe -version` 复核 GPL 状态并补齐许可合规材料。
+- 目录内随附的许可证文本应逐字取自上游官方文件，不要手抄改写。
+- 旧 Python 兼容构建若重新启用为发布物，必须重新生成其独立 SBOM；不要把第 3 节当成可直接发布的完整清单。

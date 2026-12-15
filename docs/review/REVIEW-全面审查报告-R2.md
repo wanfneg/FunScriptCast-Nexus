@@ -1,5 +1,7 @@
 # FunScriptCast-Nexus 全面审查报告（第 2 轮 · 交互链与手机端对齐）
 
+> **历史审查存档（2026-12-15 标注）**：本文为 2026-10-02 的审查记录，所审对象为旧版 `ui/`、`host_server.py` 与 Python 后端；AI 字幕、视觉识别、adb 设备文件同步已于 2026-12-15 剥离，部分结论与行号已过时。仅作历史台账，现状见 [RUST-REWRITE-STATUS.md](../RUST-REWRITE-STATUS.md)。
+
 - 仓库：`E:\Development\FunScriptCast-Nexus`，基线 `HEAD = cb81b21`；工作区另有未提交改动 `ui/app.js`(+36/−7) 与 `version.json`
 - **真源参照**：手机端 `E:\Development\FunScriptCast`（Kotlin/Compose）、头显端 `E:\Development\VRFunScriptCast`
 - 审查方式：6 名成员分线（后端交互链 / 前端控件穷举 / 手机端对齐 / 未覆盖区域 / 独立验证）+ Lead 自带只读探针

@@ -35,7 +35,6 @@ _VR_SRC = "funscriptcore/src/main/java/com/funscriptcast"
 # 双端复制文件清单（本脚本内嵌，即唯一权威清单）。
 # 每行：(phone 相对路径, vr 相对路径, 说明)
 PAIRS = [
-    ("data/AiSubtitleEngine.kt", "engine/AiSubtitleEngine.kt", "AI 字幕引擎"),
     ("ble/BleDeviceService.kt", "ble/BleDeviceService.kt", "BLE 设备服务"),
     ("ble/DeviceProtocols.kt", "ble/DeviceProtocols.kt", "BLE 协议"),
     ("data/Funscript.kt", "data/Funscript.kt", ".funscript 解析"),

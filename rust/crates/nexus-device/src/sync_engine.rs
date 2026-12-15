@@ -25,8 +25,6 @@ pub struct Action {
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct SyncState {
     pub active: bool,
-    pub live: bool,
-    pub live_coverage_ms: f64,
     pub script: String,
     pub actions: usize,
     pub sent: u64,
@@ -49,9 +47,6 @@ struct Inner {
     last_n: Option<usize>,
     skip_n: Option<usize>,
     seek_to: Option<f64>,
-    live: bool,
-    live_coverage_ms: f64,
-    live_source: String,
 }
 
 impl Default for Inner {
@@ -70,9 +65,6 @@ impl Default for Inner {
             last_n: None,
             skip_n: None,
             seek_to: None,
-            live: false,
-            live_coverage_ms: 0.0,
-            live_source: String::new(),
         }
     }
 }
@@ -191,44 +183,9 @@ impl SyncEngine {
         self.inner.lock().unwrap().last_n = None;
     }
 
-    /// 进入 AI 实时模式：动作由 `feed_live` 灌入，不读磁盘脚本。
-    pub fn start_live(&self, source: &str) {
-        let mut g = self.inner.lock().unwrap();
-        g.actions.clear();
-        g.times.clear();
-        g.path.clear();
-        g.live = true;
-        g.live_source = source.to_string();
-        g.live_coverage_ms = 0.0;
-        g.active = true;
-        g.sent = 0;
-        g.skipped = 0;
-        g.last_n = None;
-        g.skip_n = None;
-    }
-
-    /// 用引擎返回的完整动作表替换。
-    ///
-    /// last_n 复位以**自身注释**为准（动作表整体替换后同一段索引指向不同动作，
-    /// 必须复位）而非沿用 Python 的 `if grew` 写法：覆盖变短/重置时残留的
-    /// last_n 会指向表里不同的动作，漏发或多发一段。这是对 Python 基准的
-    /// **有意分叉**（Python 同款矛盾已在 2026-10 审查标记），parity 测试不覆盖
-    /// 覆盖变短场景，故此修改不影响对拍。
-    pub fn feed_live(&self, mut actions: Vec<Action>, coverage_ms: f64) -> usize {
-        actions.sort_by(|a, b| a.at.partial_cmp(&b.at).unwrap_or(std::cmp::Ordering::Equal));
-        let mut g = self.inner.lock().unwrap();
-        g.live_coverage_ms = coverage_ms;
-        g.times = actions.iter().map(|a| a.at).collect();
-        g.actions = actions;
-        g.last_n = None;
-        g.actions.len()
-    }
-
     pub fn stop(&self) {
         let mut g = self.inner.lock().unwrap();
         g.active = false;
-        g.live = false;
-        g.live_source.clear();
         g.seek_to = None;
     }
 
@@ -252,8 +209,6 @@ impl SyncEngine {
         let g = self.inner.lock().unwrap();
         SyncState {
             active: g.active,
-            live: g.live,
-            live_coverage_ms: g.live_coverage_ms,
             script: Path::new(&g.path)
                 .file_name()
                 .map(|x| x.to_string_lossy().to_string())
@@ -269,10 +224,6 @@ impl SyncEngine {
 
     pub fn is_active(&self) -> bool {
         self.inner.lock().unwrap().active
-    }
-
-    pub fn is_live(&self) -> bool {
-        self.inner.lock().unwrap().live
     }
 
     pub fn sent(&self) -> u64 {

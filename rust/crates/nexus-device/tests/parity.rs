@@ -10,7 +10,7 @@ use async_trait::async_trait;
 use nexus_device::channel::{DeviceChannel, Transport};
 use nexus_device::preset_player::{load_presets, to_segments, PresetPlayer};
 use nexus_device::protocols::kotlin_round;
-use nexus_device::sync_engine::{Action, SyncEngine};
+use nexus_device::sync_engine::SyncEngine;
 use nexus_device::{build, DeviceArbiter};
 
 // ---------------------------------------------------------------- 测试脚手架
@@ -489,52 +489,17 @@ async fn reset_resends_current_segment() {
     assert_eq!(w.calls().len(), 2, "reset 后强制重发");
 }
 
-// ---------------------------------------------------------------- AI 实时模式
+// ---------------------------------------------------------------- 脚本急停闸门
 
-/// 对应 Python 版没有的 live 链路（由 `tests/test_vision_live_sync.py` 覆盖）。
+/// 脚本会话仍在时，急停闸门（allow_move=false）必须拒发脚本帧；解除后恢复下发。
 #[tokio::test]
-async fn live_feed_replaces_actions_and_produces_frames() {
+async fn estop_blocks_script_frames() {
     let w = World::new();
-    w.arb.start_live("v.mp4");
-    assert!(w.arb.sync.is_live());
-    w.clear_calls();
-    w.arb.sync.feed_live(
-        vec![
-            Action { at: 0.0, pos: 10.0 },
-            Action { at: 1000.0, pos: 90.0 },
-            Action { at: 2000.0, pos: 10.0 },
-        ],
-        3000.0,
-    );
-    w.arb.sync.apply(0.5, 1.0).await;
-    assert_eq!(w.calls().len(), 1);
-    assert_eq!(w.calls()[0].0, 90.0, "段末位置 = 段上界 b.pos");
-
-    // 覆盖变长 → 段索引复位，同段内也重发
-    w.arb.sync.feed_live(
-        vec![
-            Action { at: 0.0, pos: 0.0 },
-            Action { at: 4000.0, pos: 55.0 },
-            Action { at: 8000.0, pos: 100.0 },
-        ],
-        8000.0,
-    );
-    w.arb.sync.apply(1.0, 1.0).await;
-    assert_eq!(w.calls().len(), 2);
-    assert_eq!(w.calls()[1].0, 55.0, "重算后的段末位置应立刻生效");
-}
-
-/// 对应 Python `test_estop_blocks_live_frames`。
-#[tokio::test]
-async fn estop_blocks_live_frames() {
-    let w = World::new();
-    w.arb.start_live("v.mp4");
-    w.arb.sync
-        .feed_live(vec![Action { at: 0.0, pos: 0.0 }, Action { at: 1000.0, pos: 100.0 }], 2000.0);
+    assert!(w.arb.start_script(&w.video()).ok);
     w.ch.set_allow_move(false);
     w.clear_calls();
     w.arb.sync.apply(0.5, 1.0).await;
-    assert_eq!(w.calls().len(), 0, "急停时 live 帧必须被拒写");
+    assert_eq!(w.calls().len(), 0, "急停时脚本帧必须被拒写");
     w.ch.set_allow_move(true);
     w.arb.sync.apply(0.6, 1.0).await;
     assert_eq!(w.calls().len(), 1, "解除急停后应恢复下发");

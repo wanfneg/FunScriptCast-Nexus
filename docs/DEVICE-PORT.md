@@ -1,5 +1,7 @@
 # 设备层 Rust 移植（阶段 1）
 
+> **历史移植记录（2026-10-19，2026-12-15 标注）｜已由当前实现取代。** 本文的“同步”指 **BLE 脚本播放同步**（`nexus-device/src/sync_engine.rs`，仍保留），不是已移除的 adb 设备文件同步。文中的 Python `vendor/device`、行号与测试数为当时口径；当前目录见 [REPO-LAYOUT.md](REPO-LAYOUT.md)，当前状态见 [RUST-REWRITE-STATUS.md](RUST-REWRITE-STATUS.md)。
+
 > 2026-10-19 ｜ 分支 `refactor/foundation`
 > 源：Python `vendor/device/`（1,317 行） → 目标：Rust `rust/crates/nexus-device/`
 

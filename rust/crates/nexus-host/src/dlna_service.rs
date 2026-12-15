@@ -203,7 +203,7 @@ impl DlnaService {
             }
         };
 
-        let mut stopped_during_start = false;
+        let stopped_during_start;
         {
             let mut g = self.inner.lock().unwrap();
             stopped_during_start = g.stopped_during_start;

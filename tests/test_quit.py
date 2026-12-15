@@ -1,11 +1,10 @@
 # -*- coding: utf-8 -*-
-"""验证 /api/quit 能真正结束进程（含字幕子进程在跑的情况）。"""
+"""验证 /api/quit 能真正结束进程。"""
 from __future__ import annotations
 
 import json
 import os
 import subprocess
-import sys
 import time
 import urllib.request
 from pathlib import Path
@@ -54,8 +53,6 @@ def wait_exit(proc: subprocess.Popen, secs: float) -> bool:
 
 def main() -> int:
     R: dict = {}
-    case = sys.argv[1] if len(sys.argv) > 1 else "plain"
-    R["case"] = case
 
     # 端口必须空着：host_server 发现 8790 已被占用时会主动退出、把请求留给已有实例，
     # 于是下面的 /api/quit 打到的是**用户正在跑的宿主**——测试杀掉了生产程序，
@@ -78,14 +75,6 @@ def main() -> int:
             if "_error" not in st:
                 break
         R["api_up"] = "_error" not in st
-        if case == "with_subtitle":
-            post("/api/subtitle/start", {})
-            for _ in range(30):
-                time.sleep(2)
-                st = get("/api/state")
-                if st.get("subtitle", {}).get("status") in ("ready", "error"):
-                    break
-            R["sub_status"] = st.get("subtitle", {}).get("status")
         time.sleep(1.0)
         # quit 之前必须先确认「自己那个进程还活着」：否则 proc 早就崩了，
         # wait_exit 会立刻返回 True，测试把一个从没被 quit 到的死进程当成退出成功。

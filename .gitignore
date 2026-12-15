@@ -2,30 +2,19 @@
 __pycache__/
 *.pyc
 
-# 大体积本地资产（模型 8GB / venv 5GB，不入库）
+# 本地虚拟环境与历史大体积资产（不入库；现产品不再依赖模型）
 .venv/
 .venv-vibevoice/
+# 本机遗留的旧 AI 字幕模型（约 8.5GB；已随三模块剥离，不入库，可手动删除）
 models/
-models/hf/
-models/vibevoice/
-# llama.cpp 运行时（llama-server.exe + CUDA 运行时约 1.1 GB）——
-# 由 tools\fetch_llama.ps1 下载复现，不入库
-vendor/llama/
 
-# 运行数据
+# 运行数据（安装目录约定：所有运行数据在 var/ 下）：
+# 设置 / DLNA 数据 / 日志 / 临时文件 / 换表备份。规则见 app/user_paths.py。
 *.log
 *.tmp
 _runtime/
-# 运行数据（安装目录约定：data/logs/run/backup 都在 var/ 下）：
-# 配置 / 术语表 / 宿主设置 / DLNA 数据 / 日志 / 临时文件 / 换表备份。
-# 见 vendor/subtitle/user_paths.py。
 /var/
 
-# 字幕缓存（运行时生成，不入库）
-/cache/
-
-# 字幕测试产物
-/tests/subtitle_out/
 /tests/_*_log.txt
 
 # 构建产物
@@ -34,6 +23,7 @@ _runtime/
 /build/.cache/
 /build/work/
 /build/__pycache__/
+test-fresh-install/
 
 # 编辑器
 .vscode/
@@ -47,48 +37,21 @@ _runtime/
 /tests/_audit.json
 /tests/_geo.json
 
-# 安装包产物
-test-fresh-install/
-models/_download/
-
-# ASR 运行时（audio.cpp CPU 版，fetch_audiocpp.ps1 拉取/构建内置）
-vendor/audiocpp/
+# 内部产物（构建暂存区 / 运行日志 / 配置备份，不入库）
+build/_thumb-probe/
+build/.cache/mpv-proto/
+@AutomationLog.txt
 nul
-build/.cache/release-carry/
-build/.cache/audiocpp-stage/llama-runtime-windows.zip
-build/.cache/qq-promo/*.zip
-build/_audiocpp-cuda-stage/
-
-# 内部产物（构建暂存区 / 评测样本与结果 / 运行日志 / 配置备份，不入库）
-build/.cache/audiocpp-stage/
-tests/_eval_*
-tests/_combo_judge_*
-vendor/subtitle/docs/*.txt
-vendor/subtitle/config.json.bak-*
 
 # libmpv 运行库（121MB，fetch_mpv.ps1 拉取；构建机与开发机就地放置）
 vendor/mpv/libmpv-2.dll
 # player 目录里的同名副本（外挂播放器弃用后已删；曾漏忽略被误提交 121MB）
 vendor/player/libmpv-2.dll
-build/_thumb-probe/
-build/.cache/mpv-proto/
-@AutomationLog.txt
 
-# ---- 2026-10-19 重构前整理 ----
-# AI 识别模块的运行缓存与权重（由 tools/fetch_vision.ps1 下载，不入库）
-/vendor/vision/cache/
-/vendor/vision/weights/
-# ONNX bundle（212MB，由 goblintrain export 生成，不入库）
-/vendor/vision/bundles/
-# 独立分发 zip（构建产物）
 # 新前端（Vite）依赖与构建产物
 /web/node_modules/
 /web/dist/
-native/vision/build/
 rust/target/
-
-# llama Vulkan 翻译运行时（约 1.1 GB）：由 tools/fetch_llama_vulkan.ps1 下载复现，不入库
-vendor/llama-vulkan/
 
 # ZCode 会话工作文件（工作流草稿等）
 .zcode/

@@ -43,7 +43,7 @@ export type RuntimeState = {
   ok: boolean;
   version: string;
   uptime: number;
-  host: { port: number; lan_ip: string; lan_api_port: number; lan_api_url: string };
+  host: { port: number; lan_ip: string };
   dlna: {
     running: boolean; starting: boolean; error: string;
     port: number; url: string | null; roots: string[];

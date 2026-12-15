@@ -12,23 +12,17 @@ mod autostart;
 mod bridge;
 mod dlna_service;
 mod extras;
-mod lan;
 mod logging;
-mod models;
 mod paths;
 mod proc_util;
 mod routes;
 mod server;
 mod settings;
 mod state;
-mod subtitle_http;
-mod subtitle_service;
-mod sync;
 mod sysinfo;
 mod tray;
 mod update;
 mod v2;
-mod vision_service;
 
 use std::sync::Arc;
 
@@ -43,9 +37,6 @@ fn release_version() -> String {
 }
 
 fn main() -> anyhow::Result<()> {
-    // 视觉运行库环境变量必须先于一切线程设置（见 vision_service::init_env）：
-    // sysinfo 的 nvidia-smi、GPU 探测线程都会 spawn 子进程读环境块
-    crate::vision_service::init_env();
     let addr = std::env::var("NEXUS_BIND").unwrap_or_else(|_| "127.0.0.1:8890".into());
     let port: u16 = addr
         .rsplit(':')
@@ -250,7 +241,7 @@ fn run_window(url: &str) {
                                 window.set_visible(false);
                             } else {
                                 tracing::info!("窗口关闭 → 退出");
-                                // 先藏窗再清理：停字幕子进程可能要一两秒，别让界面像卡死
+                                // 先藏窗再清理：停设备会话/清 DLNA 可能要一两秒，别让界面像卡死
                                 window.set_visible(false);
                                 if let Some(st) = APP_STATE.get() {
                                     shutdown_services(st);
@@ -334,7 +325,7 @@ static WINDOW_CMDS: std::sync::Mutex<Vec<WinCmd>> = std::sync::Mutex::new(Vec::n
 
 /// 全局宿主状态：窗口事件循环与托盘线程要现读设置、做退出清理。
 static APP_STATE: std::sync::OnceLock<Arc<state::AppState>> = std::sync::OnceLock::new();
-/// 服务线程的 tokio 句柄：同步线程（窗口/托盘）退出前停字幕子进程用。
+/// 服务线程的 tokio 句柄：同步线程（窗口/托盘）退出前等异步设备清理用。
 static RT_HANDLE: std::sync::OnceLock<tokio::runtime::Handle> = std::sync::OnceLock::new();
 
 /// 现读一个布尔设置（窗口事件循环里**不能**用启动时的旧值）。
@@ -364,15 +355,13 @@ fn hide_on_close() -> bool {
 
 /// 退出清理（同步上下文：窗口事件循环 / 托盘线程）。
 ///
-/// 对应 Python `request_quit` 的 `_device_cleanup / sub_stop / dlna_stop`：
-/// 先停四个运动会话，再停字幕常驻进程（audiocpp 约 3GB，不能留成孤儿），最后停 DLNA。
+/// 先停四个运动会话，再停 DLNA，最后等异步设备清理完成。
 pub fn shutdown_services(st: &Arc<state::AppState>) {
     st.arb.stop_all();
     let _ = st.dlna.stop();
     if let Some(h) = RT_HANDLE.get() {
         let st = Arc::clone(st);
         let _ = h.block_on(async move {
-            stop_subtitle_bounded(&st).await;
             st.arb.ch.cleanup_async().await;
         });
     }
@@ -382,20 +371,7 @@ pub fn shutdown_services(st: &Arc<state::AppState>) {
 pub async fn shutdown_services_async(st: &Arc<state::AppState>) {
     st.arb.stop_all();
     let _ = st.dlna.stop();
-    stop_subtitle_bounded(st).await;
     st.arb.ch.cleanup_async().await;
-}
-
-/// 停字幕子进程（最多等 5s）：退出流程不能因为字幕锁/进程回收卡住不退。
-async fn stop_subtitle_bounded(st: &Arc<state::AppState>) {
-    let stop = async {
-        let parts = {
-            let svc = st.subtitle.lock().await;
-            svc.start_parts()
-        };
-        crate::subtitle_service::SubtitleService::run_stop(&parts).await;
-    };
-    let _ = tokio::time::timeout(std::time::Duration::from_secs(5), stop).await;
 }
 
 /// IPC 结果队列（后台线程 → 事件循环 → 页面）。
@@ -429,22 +405,6 @@ async fn run_server(
     let _ = APP_STATE.set(Arc::clone(&st));
     let _ = RT_HANDLE.set(tokio::runtime::Handle::current());
     st.logs.info(format!("nexus-host 启动，监听 {addr}"));
-
-    // 字幕状态后台刷新：/api/state 每秒轮询，探测绝不能在请求路径上做
-    tokio::spawn(crate::routes::subtitle_refresher(std::sync::Arc::clone(&st)));
-
-    // 头显字幕服务：8756，头显零改动的硬契约（/health、/transcribe、/transcribe/stream）。
-    // 端口被旧 Python 实例占用时只记日志，不阻塞宿主启动。
-    let subtitle_port = {
-        let svc = st.subtitle.lock().await;
-        svc.cfg.server.port
-    };
-    if subtitle_port != 0 {
-        tokio::spawn(crate::subtitle_http::serve(
-            std::sync::Arc::clone(&st),
-            subtitle_port,
-        ));
-    }
 
     // dlna_auto_start：根目录配好就自动起（与 Python 版一致）
     if st.settings.get_bool("dlna_auto_start").unwrap_or(true) {
@@ -484,22 +444,6 @@ async fn run_server(
     };
     let _ = ready.send(port);
 
-    // subtitle_auto_start：服务就绪后按设置后台拉起（Python `host_server.py:5173-5177`）。
-    // 必须放后台：冷启动最长 60/120s，绝不能阻塞监听/开窗。
-    if st.settings.get_bool("subtitle_auto_start").unwrap_or(false) {
-        st.logs.info("字幕自动启动：按设置后台拉起");
-        let st_sub = Arc::clone(&st);
-        tokio::spawn(async move {
-            let r = crate::routes::start_subtitle(&st_sub).await;
-            let chunk = r
-                .get("recommended_chunk_sec")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(0);
-            st_sub
-                .logs
-                .info(format!("字幕自动启动已提交（建议分块 {chunk}s）"));
-        });
-    }
 
     // 托盘：显示 / 退出。托盘起不来不影响宿主（无桌面会话的环境照样能跑）。
     let tray = tray::start("FunScriptCast-Nexus", "FunScriptCast-Nexus");
@@ -522,7 +466,7 @@ async fn run_server(
                     }
                     tray::TrayEvent::Quit => {
                         logs.info("托盘：退出");
-                        // 把会话/字幕子进程/DLNA 收干净再退（Python `request_quit` 同义）。
+                        // 把会话/DLNA 收干净再退（Python `request_quit` 同义）。
                         // 当前在 tokio 阻塞线程里，不能直接 block_on：另起系统线程做同步清理。
                         let st3 = Arc::clone(&st2);
                         std::thread::spawn(move || {
@@ -537,17 +481,6 @@ async fn run_server(
         });
     } else {
         st.logs.warn("托盘未启动（无桌面会话或图标加载失败）");
-    }
-
-    // 头显局域网接口：白名单四路由，绑 0.0.0.0。起不来只记警告，不影响主服务。
-    {
-        let st_lan = Arc::clone(&st);
-        let lp = lan::lan_port();
-        tokio::spawn(async move {
-            if let Err(e) = lan::serve(st_lan, lp).await {
-                tracing::warn!("头显接口未启动（{lp}）：{e}");
-            }
-        });
     }
 
     axum::serve(listener, app).await?;

@@ -14,7 +14,7 @@ use crate::state::AppState;
 /// 静态资源与接口一律 `no-cache`。
 ///
 /// ui-legacy 的 app.js/styles.css 不带内容哈希，WebView2 会按启发式缓存旧脚本：
-/// 前端逻辑改了、安装包也更新了，界面却还在跑上一版（AI 按钮双触发修完后仍复现）。
+/// 前端逻辑改了、安装包也更新了，界面却还在跑上一版（缓存旧脚本）。
 async fn no_cache(
     req: axum::extract::Request,
     next: axum::middleware::Next,
@@ -40,52 +40,6 @@ async fn unknown_api(req: axum::extract::Request) -> axum::response::Response {
         })),
     )
         .into_response()
-}
-
-/// 面向 0.0.0.0 服务的通用跨站写防护（8791 LAN API / 8756 头显字幕服务）。
-///
-/// 与主服务的 `reject_cross_site_writes` 同一威胁模型：本机任意网页都能对
-/// `http://127.0.0.1:{port}` 发 no-cors POST——在这里等于"跨站拉起 3GB 的
-/// 模型进程"或"触发 GPU 推理"。写方法带 Origin 且 Origin 主机不是本机
-/// （回环 / localhost / 本机局域网 IP）一律 403；
-/// curl/头显等非浏览器调用不带 Origin，不受影响。
-pub async fn deny_foreign_writes(
-    req: axum::extract::Request,
-    next: axum::middleware::Next,
-) -> axum::response::Response {
-    use axum::http::{header, Method, StatusCode};
-    use axum::response::IntoResponse;
-    let is_write = matches!(
-        *req.method(),
-        Method::POST | Method::PUT | Method::DELETE | Method::PATCH
-    );
-    if is_write {
-        if let Some(origin) = req.headers().get(header::ORIGIN).and_then(|v| v.to_str().ok()) {
-            let host = origin_host(origin);
-            let allowed = [
-                "127.0.0.1".to_string(),
-                "::1".to_string(),
-                "localhost".to_string(),
-                crate::sysinfo::lan_ip(),
-            ];
-            let foreign = match &host {
-                Some(h) => !allowed.iter().any(|a| a.eq_ignore_ascii_case(h)),
-                // Origin: null（sandboxed iframe 等）一律视为外来
-                None => true,
-            };
-            if foreign {
-                return (
-                    StatusCode::FORBIDDEN,
-                    axum::Json(serde_json::json!({
-                        "ok": false,
-                        "error": "跨站写请求已拒绝",
-                    })),
-                )
-                    .into_response();
-            }
-        }
-    }
-    next.run(req).await
 }
 
 /// 从 Origin 头取主机名（去协议、去端口；IPv6 保留 [] 内部分）。
@@ -195,44 +149,17 @@ pub fn build(state: Arc<AppState>) -> Router {
         // ---- 快捷动作 / 预设 ----
         .route("/api/quick", get(routes::get_quick).post(routes::post_quick))
         .route("/api/preset", get(routes::get_preset).post(routes::post_preset))
-        // ---- 未移植子系统（明确 501，不假装成功） ----
+        // ---- 更新 ----
         .route(
             "/api/update/check",
             get(crate::update::check_route).post(crate::update::check_route),
         )
         .route("/api/update/download", post(crate::update::download_route))
         .route("/api/update/install", post(crate::update::install))
-        .route("/api/models/catalog", get(crate::models::catalog))
-        .route("/api/models/download", post(crate::models::download_route))
-        .route("/api/vision/state", get(routes::vision_status))
-        .route("/api/vision/open", post(routes::vision_open))
-        .route("/api/vision/actions", get(routes::vision_actions))
-        .route("/api/vision/close", post(routes::vision_close))
-        .route("/api/vision/selfcheck", get(routes::vision_selfcheck))
-        // 旧前端/旧脚本仍在调用的兼容接口
-        .route("/api/vision/auto", post(routes::vision_auto))
-        .route("/api/vision/start", post(routes::vision_start_compat))
-        .route("/api/vision/stop", post(routes::vision_close))
-        .route("/api/vision/runtime/remove", post(crate::extras::vision_runtime_remove))
         .route("/api/win/show", post(routes::win_show))
-        .route("/api/subtitle/status", get(routes::subtitle_status))
-        .route("/api/subtitle/start", post(routes::subtitle_start))
-        .route("/api/subtitle/stop", post(routes::subtitle_stop))
-        .route("/api/subtitle/config", get(routes::subtitle_config).post(routes::subtitle_config_save))
-        .route("/api/subtitle/translate", post(routes::subtitle_translate))
-        .route("/api/subtitle/stream", post(routes::subtitle_stream))
-        .route("/api/subtitle/models", get(crate::extras::subtitle_models))
-        .route("/api/subtitle/asr-models", get(crate::extras::subtitle_asr_models))
-        .route("/api/subtitle/translate-test", post(crate::extras::subtitle_translate_test))
-        .route("/api/subtitle/reclaim", post(crate::extras::subtitle_reclaim))
         .route("/api/library/browse", get(crate::extras::library_browse))
         .route("/api/device/settings", post(crate::extras::device_settings))
-        .route("/api/sync/devices", post(crate::extras::sync_devices))
-        .route("/api/sync/connect", post(crate::extras::sync_connect))
-        .route("/api/sync/disconnect", post(crate::extras::sync_disconnect))
-        .route("/api/sync/run", post(crate::extras::sync_run))
         .route("/api/js-error", post(crate::extras::js_error))
-        .route("/api/vision/runtime/install", post(crate::extras::vision_runtime_install))
         .route("/api/library/state", get(routes::library_state))
         .route("/api/library/rescan", post(routes::library_rescan))
         .route("/api/library/items", get(routes::library_items))
@@ -324,7 +251,11 @@ mod tests {
         assert_eq!(v["ok"], true);
         assert_eq!(v["version"], "0.1.0-rust-test");
         assert!(v["device"].is_object());
-        assert!(v["sync"].is_object());
+        assert!(v["dlna"].is_object());
+        // 文件同步 / 字幕 / 视觉已整体剥离：旧字段不再出现在总状态中。
+        assert!(v.get("sync").is_none());
+        assert!(v.get("subtitle").is_none());
+        assert!(v.get("vision").is_none());
         assert!(v["settings"].is_object());
     }
 
@@ -354,18 +285,18 @@ mod tests {
         }
     }
 
+    /// 三模块已整体剥离：相关接口必须落入未知接口兜底（404 JSON），不能留半套。
     #[tokio::test]
-    async fn all_subsystems_are_wired() {
-        // 所有子系统接线后不再有 501 桩：这些曾经是 not_ported 的接口都应正常回 200
+    async fn stripped_module_endpoints_are_gone() {
         for p in [
             "/api/models/catalog",
             "/api/vision/state",
             "/api/subtitle/status",
-            "/api/dlna/state",
+            "/api/subtitle/models",
         ] {
             let (status, v) = get_json(app(), p).await;
-            assert_eq!(status, StatusCode::OK, "{p} 应已接线");
-            assert!(v.get("not_ported").is_none(), "{p} 不应再有 not_ported");
+            assert_eq!(status, StatusCode::NOT_FOUND, "{p} 应已移除");
+            assert_eq!(v["ok"], false, "{p} 应回 JSON 404");
         }
     }
 
@@ -553,24 +484,4 @@ mod tests {
         assert_eq!(v["settings"]["theme"], "dark");
     }
 
-    /// 前端读 `r.stopped` 区分"已停止"与"本来就没运行"（Python `sub_stop()` 同款）。
-    #[tokio::test]
-    async fn subtitle_stop_reports_stopped_flag() {
-        let app = app();
-        let res = app
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri("/api/subtitle/stop")
-                    .header("content-type", "application/json")
-                    .body(Body::from("{}"))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        let bytes = axum::body::to_bytes(res.into_body(), 1 << 20).await.unwrap();
-        let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(v["ok"], true);
-        assert_eq!(v["stopped"], false, "测试进程没拉起过字幕服务，应为 false");
-    }
 }

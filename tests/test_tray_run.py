@@ -21,7 +21,7 @@ from pathlib import Path
 
 APP_DIR = Path(__file__).resolve().parent.parent
 PY = APP_DIR / ".venv" / "Scripts" / "python.exe"
-# 设置文件在**安装目录** data\ 下（不是 %APPDATA%！见 vendor/subtitle/user_paths.py）。
+# 设置文件在**安装目录** data\ 下（不是 %APPDATA%！路径规则见 app/user_paths.py）。
 # 直接问宿主要路径，别在这里抄一份——路径规则变了这里不该跟着改。
 sys.path.insert(0, str(APP_DIR))
 import host_server as H  # noqa: E402
@@ -94,7 +94,7 @@ def main() -> int:
     shutil.copy2(SETTINGS, BACKUP)
     s = json.loads(SETTINGS.read_text(encoding="utf-8"))
     s.update({"close_to_tray": False, "start_minimized": False,
-              "subtitle_auto_start": False, "dlna_auto_start": False})
+              "dlna_auto_start": False})
     SETTINGS.write_text(json.dumps(s, ensure_ascii=False, indent=2), encoding="utf-8")
 
     proc = subprocess.Popen([str(PY), str(APP_DIR / "host_server.py")], cwd=str(APP_DIR))

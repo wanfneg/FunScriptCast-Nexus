@@ -74,7 +74,7 @@ function check(ok, label, detail) {
   await sleep(400);
 
   // ---- 2. 页面过渡：旧页必须被清掉 .leaving，否则会残留并挡住新页
-  await evalJs(`document.querySelector('button[data-page="subtitle"]').click()`);
+  await evalJs(`document.querySelector('button[data-page="library"]').click()`);
   await sleep(60);
   const mid = await evalJs(`(() => ({ leaving: document.querySelectorAll('.page.leaving').length,
       active: document.querySelectorAll('.page.active').length }))()`);
@@ -84,7 +84,7 @@ function check(ok, label, detail) {
       enter: document.querySelectorAll('.page.enter').length }))()`);
   check(mid.leaving >= 1, '切换瞬间旧页有 .leaving（过渡确实在跑）', `leaving=${mid.leaving}`);
   check(after.leaving === 0, '.leaving 会被清理（不会残留）', `leaving=${after.leaving}`);
-  check(after.active === 'page-subtitle', '新页已激活', after.active);
+  check(after.active === 'page-library', '新页已激活', after.active);
 
   // ---- 3. 隐藏页里的分段控件在显示后必须重新摆位
   await evalJs(`document.querySelector('button[data-page="settings"]').click()`);

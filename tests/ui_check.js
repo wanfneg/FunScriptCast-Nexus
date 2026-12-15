@@ -1,4 +1,4 @@
-// 前端集成自查：无头 Chrome 打开真实宿主页面，验证数据绑定与控制台错误
+// 前端集成自查：无头 Chrome 打开真实宿主页面，验证 4 个保留页（dashboard/library/dlna/settings）的数据绑定与控制台错误
 // 用法：先启动 host_server.py，再执行 `node tests/ui_check.js`
 const http = require('http');
 const { spawn } = require('child_process');
@@ -59,48 +59,60 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
   await send('Page.enable');
   await sleep(2500);   // 等首屏 + 一次轮询
 
-  const expr = `(() => {
+  const expr = `(async () => {
+    const sleep = ms => new Promise(r => setTimeout(r, ms));
     const t = s => (document.querySelector(s) || {}).textContent || null;
     const cls = s => { const e = document.querySelector(s); return e ? e.className : null; };
-    // 切到「设备同步」页，验证渲染与控件就位
-    const navBtn = document.querySelector('button[data-page="sync"]');
-    if (navBtn) navBtn.click();
-    const syncPage = {
-      navExists: !!navBtn,
-      pageActive: (document.querySelector('#page-sync') || {}).className,
-      badge: t('#syncDevBadge'),
-      sub: t('#syncDevSub'),
-      adb: (document.querySelector('#syncAdbPath') || {}).value,
-      deviceOptions: Array.from(document.querySelectorAll('#syncDeviceSel option')).map(o => o.value),
-      scriptLocal: (document.querySelector('#syncScriptLocal') || {}).value,
-      scriptDevice: (document.querySelector('#syncScriptDevice') || {}).value,
-      scriptBadge: t('#syncScriptBadge'),
-      scriptResult: t('#syncScriptResult'),
-      videoBadge: t('#syncVideoBadge'),
-      logLines: document.querySelectorAll('#syncLogInner > div').length,
-      pickButtons: document.querySelectorAll('[data-pick]').length,
-      winCtrl: !!document.querySelector('#winClose') && !!document.querySelector('#winMin'),
-      dragRegion: (document.querySelector('.titlebar') || {}).className,
+    const val = s => (document.querySelector(s) || {}).value;
+    const disp = s => { const e = document.querySelector(s); return e ? e.style.display : null; };
+    // 逐页切换 4 个保留页（dashboard/library/dlna/settings）；已剥的 subtitle/sync 页不再探测
+    const pages = {};
+    const navTo = async p => {
+      const b = document.querySelector('button[data-page="' + p + '"]');
+      if (b) b.click();
+      await sleep(260);   // 等 170ms 的 leaving 清理定时器跑完，避免读到过渡态
+      const el = document.querySelector('#page-' + p);
+      pages[p] = { navExists: !!b, pageActive: el ? el.className : null };
     };
-    if (navBtn) document.querySelector('button[data-page="dashboard"]').click();
+    await navTo('library');
+    const libraryPage = Object.assign(pages.library, {
+      title: t('#vlBrowseTitle'),
+      count: t('#vlCount'),
+      browseBody: !!document.querySelector('#vlBrowseBody'),
+      backHidden: disp('#vlBack') === 'none',
+      playViewHidden: disp('#vlPlayView') === 'none',
+      video: !!document.querySelector('#vlVideo'),
+    });
+    await navTo('dlna');
+    const dlnaPage = Object.assign(pages.dlna, {
+      badge: t('#dlnaBadge'),
+      url: val('#dlnaUrl'),
+      roots: document.querySelectorAll('#rootList .row').length,
+    });
+    await navTo('settings');
+    const settingsPage = Object.assign(pages.settings, {
+      dlnaAuto: !!document.querySelector('#setDlnaAuto'),
+      closeTray: !!document.querySelector('#setCloseTray'),
+      startMin: !!document.querySelector('#setStartMin'),
+      libRootAdd: !!document.querySelector('#libRootAdd'),
+      libRootList: !!document.querySelector('#libRootList'),
+    });
+    await navTo('dashboard');
     return {
       title: document.title,
-      pills: { dlna: t('#pillDlna'), sub: t('#pillSub'), gpu: t('#pillGpu') },
-      rail: { dlna: t('#railDlnaD'), dlnaCls: cls('#railDlna'), sub: t('#railSubD'), gpu: t('#railGpuD'), gpuU: t('#railGpuU') },
+      pages: pages,
+      pills: { dlna: t('#pillDlna'), gpu: t('#pillGpu') },
+      rail: { dlna: t('#railDlnaD'), dlnaCls: cls('#railDlna'), gpu: t('#railGpuD'), gpuU: t('#railGpuU') },
       metrics: { roots: t('#mRoots'), uptime: t('#mUptime'), gpuText: t('#gpuText') },
       ringPct: t('#gpuRing .pct'),
       ringOffset: (document.querySelector('#gpuRing .fg') || {}).style ? document.querySelector('#gpuRing .fg').style.strokeDashoffset : null,
-      dlnaPage: { badge: t('#dlnaBadge'), url: (document.querySelector('#dlnaUrl')||{}).value, roots: document.querySelectorAll('#rootList .row').length },
-      subPage: { badge: t('#subBadge'), model: t('#subModel'), device: t('#subDevice') },
-      syncPage: syncPage,
+      dlnaPage: dlnaPage,
+      libraryPage: libraryPage,
+      settingsPage: settingsPage,
       timeline: document.querySelectorAll('#timeline .tl-item').length,
       ver: t('#verLine'), aboutIp: t('#aboutIp'),
-      settings: {
-        dlnaAuto: !!document.querySelector('#setDlnaAuto'),
-        subAuto: !!document.querySelector('#setSubAuto'),
-        closeTray: !!document.querySelector('#setCloseTray'),
-        startMin: !!document.querySelector('#setStartMin'),
-      },
+      winCtrl: !!document.querySelector('#winClose') && !!document.querySelector('#winMin'),
+      dragRegion: cls('.titlebar'),
       navIndicator: (() => { const e = document.querySelector('#navInd'); return e ? { h: Math.round(e.getBoundingClientRect().height), op: getComputedStyle(e).opacity } : null; })(),
       overflow: { x: document.documentElement.scrollWidth - innerWidth, y: document.documentElement.scrollHeight - innerHeight },
       domNodes: document.getElementsByTagName('*').length,
@@ -108,7 +120,7 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
     };
   })()`;
 
-  const r = await send('Runtime.evaluate', { expression: expr, returnByValue: true });
+  const r = await send('Runtime.evaluate', { expression: expr, returnByValue: true, awaitPromise: true });
   console.log(JSON.stringify({ logs, dom: r.result?.result?.value }, null, 2));
   ws.close();
   chrome.kill();

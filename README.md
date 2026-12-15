@@ -10,110 +10,67 @@
 
 **沟通渠道**：QQ `2831691505`
 ---
-面向 VR 观影的 PC 端控制中枢：**DLNA 媒体服务 + AI 实时字幕 + 设备同步**。
+面向 VR 观影的 PC 端控制中枢：**DLNA 媒体服务 + 媒体库/内置播放器 + BLE 设备直连**。
 
-- 下载安装包：[Releases](https://github.com/wanfneg/FunScriptCast-Nexus/releases/latest)（Windows 10/11 x64，约 170MB，识别运行时已内置）
-- 源码即本仓库（公开），构建与开发说明见文末
+- 下载安装包：[Releases](https://github.com/wanfneg/FunScriptCast-Nexus/releases/latest)（Windows 10/11 x64）
+- 源码即本仓库（公开）；当前产品是 Rust 版（`rust/` 宿主 + `ui-legacy/` 界面），构建与开发说明见文末
 
-![仪表盘](docs/screenshots/dashboard.png)
+> **版本说明（2026-12-15）**：本仓库已移除 AI 字幕、视频 AI 识别（视觉）与 adb 设备文件同步，以及它们的模型、运行时和界面；旧的 Python 实现与文档仅作历史参考。当前功能以下文为准。
 
-## 快速上手：四步出字幕
+## 快速上手
 
-**① 安装** —— 下载 `FunScriptCast-Nexus-Setup-*.exe`，向导里选安装目录。
-**选空间充足的盘**（模型以十 GB 计），C 盘一个字节都不落。
+**① 安装** —— 下载 `FunScriptCast-Nexus-Setup-*.exe` 按向导安装。默认装到 `%LOCALAPPDATA%\Programs\FunScriptCast-Nexus`（可改目录），不需要管理员权限。安装包已带 ffmpeg/ffprobe；界面使用系统 WebView2（Win11 自带，Win10 若缺失请安装 Edge WebView2 Runtime）。
 
-**② 添加媒体库** —— 「DLNA 服务器」页添加你的视频目录，服务自动启动。
-头显 / 播放器（DeoVR 等）在同一局域网里会自动发现设备 **FunScriptCast-DLNA**，
-视频外挂的同名 .srt/.ass 字幕也能直接切换。
+**② DLNA 投屏（可选）** —— 打开「DLNA 服务器」页，添加视频根目录并启动服务。同一局域网里的头显 / 播放器（DeoVR 等）会发现 `FunScriptCast-DLNA`；视频同目录的外挂字幕（.srt / .ass / .vtt）可直接切换。
 
-**③ 下载模型** —— 「AI 字幕」页的模型列表里点「下载」：
-至少一个**识别模型**（0.6B 够用，1.7B 质量更高），再加一个**翻译模型**
-（看日语片选 Sakura，英语片选 Hy-MT2；每个都有低显存和高画质两档）。下载支持断点续传。
-
-**④ 开字幕** —— 「AI 字幕」页点「启动服务」，状态变**就绪**即可。
-播放器正常播放，中文字幕自动上屏；PC 端空闲 5 分钟（可调）自动回收显存，下次播放自动再起。
+**③ 媒体库与设备联动** —— 在「设置 → 媒体库」添加目录，回「视频联动」页浏览海报墙并点开视频（内置播放器）；在「设置 → 设备」点「扫描并连接」直连 BLE 设备，即可按脚本进度联动。预设、爆发、待机缓动与一键急停在联动页下方。
 
 ## 功能一览
 
-### AI 实时字幕
-
-![AI 字幕](docs/screenshots/subtitle-engine.png)
-
-- **识别**：Qwen3-ASR 本地常驻推理，支持日语 / 英语；识别运行时（CPU 版）已内置安装包，
-  NVIDIA 显卡用户可切 CUDA 提速。
-- **混合切句**：静音定界 + 语音检测赋时，按整句出字，时间戳贴近说话时刻；
-  长句还有**渐进出字**（临时稿先上屏、定稿自动覆盖），追得上节奏。
-- **翻译**：本地 llama.cpp 承载，**按片源语言自动路由**——日语走 Sakura 系、英语走
-  Hy-MT2 系，热切换无需重启；启动时自动预热，首句字幕不等模型冷启动。
-- **翻译后端可换**：本地 llama.cpp 之外还有 Ollama、云端 OpenAI 兼容 API 可选；
-  「测试一句」会真翻一句给你看，直连译文 / 管线译文 / 上游原始报错三段分明，
-  key 错、余额不足、模型名错一眼可辨。
-
-### 模型中心
-
-![模型下载](docs/screenshots/subtitle-models.png)
-
-| 类别 | 条目 | 显存约 | 说明 |
-|---|---|---|---|
-| 识别 | Qwen3-ASR-0.6B | 1.3GB | 默认档，速度质量均衡 |
-| 识别 | Qwen3-ASR-1.7B | 3.6GB | 转录质量更高（官方分片权重下载后自动合并） |
-| 日语翻译 | Sakura-7B / 1.5B | 4.4 / 1.4GB | 7B 质量更好，1.5B 低显存推荐 |
-| 英语翻译 | Hy-MT2-7B / 1.8B | 4.7 / 1.2GB | 7B 质量更好，1.8B 低显存推荐 |
-| 运行时 | llama.cpp（CUDA） | — | 本地翻译必需，下载列表一键获取 |
-
-- 下载列表带**状态与进度**（已安装 / 未安装 / 百分比），装完自动接好配置。
-- 「识别与翻译」卡实时显示**显存预算**（识别 + 翻译 + 运行时），空闲不足会提示降档，
-  8GB 卡也能安心选组合。
-
 ### DLNA 媒体服务
-
-![DLNA](docs/screenshots/dlna.png)
 
 - SSDP 自动发现 + UPnP 目录浏览，**DeoVR 兼容**（UTF-8 中文文件名不乱码）。
 - 视频同目录的外挂字幕（.srt / .ass / .vtt）播放时可直接切换。
-- 媒体根目录随便加几个盘；路径带引号/空格自动规整。
+- 媒体根目录可加多个；路径带引号/空格自动规整；默认端口 8899，可在页面修改。
+- 服务状态、本机地址、媒体根与服务日志集中在「DLNA 服务器」页；仪表盘可快捷启停。
 
-### 设备同步
+### 视频联动（媒体库 · 内置播放器 · BLE 设备直连）
 
-![设备同步](docs/screenshots/sync.png)
+- **媒体库**：扫描本地与网盘挂载目录，本地磁盘生成缩略图海报墙（时长/缩略图由随包 ffmpeg/ffprobe 提供），网络盘只列文件名、不逐文件探测；支持 16:9 / 4:3 卡片与观看进度。
+- **内置播放器**：应用内直接播放（WebView `<video>`，无需外部播放器），支持选择 .funscript 脚本、倍速、画中画、小窗与全屏；时间轴热力图可点击跳转。HEVC/10bit 等编码若打不开，可改用 DeoVR 等通过 DLNA 播放。
+- **BLE 设备直连**：ServeU / VorzePiston 等设备直连 PC（无需手机）。脚本按**段一帧**机制与视频进度同步下发，支持 24 预设、爆发、随机、待机缓动、一键爆发、一键急停，行为与手机端对齐；设置页提供扫描/连接、跳过静止段、方向反转、VorzePiston 模式、电机狂暴模式（默认关闭）与手动位置/延迟控制。
+- **预设与联动**：预设配速、输出上限等设置可与预设/爆发联动。
 
-- 脚本（.funscript）与视频经 adb **增量同步**到 Quest / 安卓手机，
-  只推新增与变更文件，进度与结果在传输日志里可查。
+### 控制台与系统集成
 
-### 视频联动（媒体库 · 播放器 · 设备直连）
-
-- **媒体库**：扫描本地与网盘挂载目录，视频海报墙带缩略图与观看进度；
-  无 ffmpeg 依赖（时长/缩略图走 libmpv 抽帧）。
-- **内置播放器**：应用内直接播放（WebView 内置，无需外部播放器），与联动页脚本进度实时对齐。
-- **BLE 设备直连**：ServeU / VorzePiston 等玩具直连 PC（无需手机）——
-  脚本按**段一帧**机制与视频同步下发（与手机端同构），支持预设播放（24 预设 /
-  爆发 / 随机）、待机缓动、一键爆发、一键急停；行为与手机端逐项对齐。
-- **关联项**：输出上限、速度等设置可与预设/爆发联动。
+- **仪表盘**：DLNA 服务状态、CPU/内存/GPU 资源、运行时长、快捷启停与最近事件。
+- **托盘**：关闭窗口最小化到托盘；可设启动时隐藏主窗口、开机自启。
+- **设置**：通用启动、设备、手动控制、缓动、媒体库、更新、关于。
+- **更新**：在「设置 → 更新」手动检查并下载安装。
 
 ## 常见问题
 
 | 现象 | 处置 |
 |---|---|
-| 显存不够 / 提示降档 | 翻译换低显存档（Sakura-1.5B / Hy-MT2-1.8B），或把识别换回 0.6B |
-| 首句字幕特别慢 | 多为服务刚启动的一次性成本（模型加载 + 预热），之后正常 |
-| 播放没有字幕 | 仪表盘看「AI 字幕服务」是否就绪；模型未安装会在下载列表标出 |
-| 下载中断 | 直接重试，断点续传接着下 |
-| 想彻底重来 | 关程序后删安装目录里的 `var\data\`，即恢复出厂（模型不受影响） |
+| 头显找不到 DLNA | 确认 PC 与头显在同一局域网；查看「DLNA 服务器」页的监听端口/本机地址，并在 Windows 防火墙放行；服务需处于运行状态 |
+| 视频没有缩略图 | 官方安装包已带 ffmpeg/ffprobe；缺失时重新安装或把 ffmpeg.exe、ffprobe.exe 放到程序目录。网络盘只列文件名，不生成缩略图 |
+| 内置播放器打不开视频 | 可能是编码不受支持（HEVC/10bit），或 DLNA 服务没在跑；可改由 DeoVR 等通过 DLNA 播放 |
+| 找不到 BLE 设备 / 连不上 | 确认系统蓝牙已开、适配器可用，设备未被手机占用；在「设置 → 设备」重试「扫描并连接」或「刷新」 |
+| 想彻底重来 | 退出程序后删除安装目录里的 `var\data\`（设置会恢复默认）。旧版遗留的 `models\` 安装器不会删除，确认不需要后可手动删除以释放空间 |
 
 ## 数据与升级
 
-- 你的全部数据（配置 / 模型 / 日志）都在安装目录里：`var\data\`（几十 KB，含云端 key 与设置）、
-  `models\`、`var\logs\`。**C 盘零写入**。
-- 升级 = 直接装新包：只覆盖程序文件，`var\` 与 `models\` 一律不碰。
-- 备份换机：拷走 `var\data\` 即可，模型可重新下载。
+- 数据都在安装目录：设置 `var\data\integrated_settings.json`，日志 `var\logs\`，运行态 `var\run\`。
+- 升级 = 直接装新包：覆盖程序文件，保留 `var\` 下的用户数据；升级前备份 `var\data\` 更稳妥。
+- 备份换机：拷走 `var\data\` 即可。卸载时 `var\` 也会保留，如需清净请手动删除。
+- 旧版 AI 字幕/视觉运行时与模型不再随包；新版安装器会清理部分旧版运行时目录（详见 `build/installer/nexus-rust.iss`）。
 
 ## 给开发者
 
-- 字幕服务跑的是 `vendor\subtitle` 快照：改代码后 `tools\sync_distapp.ps1` 同步；
-  改 `host_server.py` 须 `build\build_exe.ps1` 重编。构建前 `adb kill-server`。
-- 运行测试：`tests\test_pipeline_unit.py`（管线 17 项）、`tests\test_merge_shards.py`（分片合并）、
-  `tests\test_device_arbiter.py`（设备单一写者仲裁 30 项）。
-- 架构、协议与排障史：[docs/AI-SUBTITLE-STATUS.md](docs/AI-SUBTITLE-STATUS.md)（注意其顶部时效说明）。
-- 文档全集、权威性与时效状态：[docs/文档地图.md](docs/文档地图.md)。
-- 仓库目录结构与新增文件该放哪：[docs/REPO-LAYOUT.md](docs/REPO-LAYOUT.md)。
-- 第三方组件与许可证台账：[docs/THIRD-PARTY-NOTICES.md](docs/THIRD-PARTY-NOTICES.md)（含 libmpv 等大组件说明）。
+- **构建 Rust 产品**：`powershell -ExecutionPolicy Bypass -File build\build_rust.ps1`（需要 Rust 工具链、Inno Setup 6，以及 PATH 中的 ffmpeg/ffprobe）。产物在 `artifacts\app-rust\` 与 `artifacts\installer-rust\`；`-NoBuild` / `-NoCompile` 可跳过对应步骤。
+- **测试**：`cd rust; cargo test --workspace --offline`（各 crate 的测试数见 [docs/RUST-REWRITE-STATUS.md](docs/RUST-REWRITE-STATUS.md)）。
+- **旧 Python 实现**：`host_server.py`、`app/`、`vendor/dlna/` 等与旧打包链（`build\build_exe.ps1`、`build\build_installer.ps1`、`build/installer/setup.iss`）仍在仓库中，已剥离三模块、仅作历史对照/兼容构建，不是当前产品。
+- 文档索引与权威性：[docs/文档地图.md](docs/文档地图.md)
+- 仓库目录结构与新增文件该放哪：[docs/REPO-LAYOUT.md](docs/REPO-LAYOUT.md)
+- 第三方组件与许可证台账：[docs/THIRD-PARTY-NOTICES.md](docs/THIRD-PARTY-NOTICES.md)
+ - 项目以 MIT 许可发布，许可见仓库根 `LICENSE`（Copyright (c) 2026 wanfneg）。历史设计与审查资料见 `docs/design/`、`docs/review/`、`docs/dev-archive/`、`docs/dev-history/`（均为只读存档）。

@@ -19,17 +19,12 @@ pub fn defaults() -> Value {
         "launch_on_boot": false,
         "theme": "light",
         "motion": "full",
-        "subtitle_auto_start": false,
         "library_roots": [],
         "library_card_aspect": "16:9",
         "video_link": {},
         "mini_heatmap": true,
         "script_folder": "",
         "video_folder": "",
-        "device_folder": "/sdcard/Movies",
-        "device_folder_script": "/sdcard/Funscript",
-        "device_folder_video": "/sdcard/Movies",
-        "sync_force_full": false,
         "device": {
             "script_sync": true,
             "preset_speed": 100,
@@ -44,7 +39,6 @@ pub fn defaults() -> Value {
                 "idle_detect_seconds": 5, "link_percent": false
             }
         },
-        "sync_delete_extra": false
     })
 }
 
@@ -197,13 +191,7 @@ impl Settings {
 
 /// 与 Python 读设置时同款：路径类字段去引号/空白，空项丢弃。
 fn normalize_paths(v: &mut Value) {
-    const PATH_KEYS: [&str; 5] = [
-        "script_folder",
-        "video_folder",
-        "device_folder",
-        "device_folder_script",
-        "device_folder_video",
-    ];
+    const PATH_KEYS: [&str; 2] = ["script_folder", "video_folder"];
     let Some(o) = v.as_object_mut() else { return };
     for k in PATH_KEYS {
         if let Some(s) = o.get(k).and_then(|x| x.as_str()) {

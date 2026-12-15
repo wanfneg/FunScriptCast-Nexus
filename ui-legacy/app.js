@@ -46,7 +46,7 @@
      每秒一次的 /api/state 回填会把"用户刚改过"的控件改回服务器旧值。聚焦中的框有
      activeElement 可挡，但**已失焦、尚未落盘**的编辑挡不住：用户填完直接点旁边的按钮
      → 按钮 mousedown 让输入框失焦 → 下一次轮询把文本改回旧值，而按钮那一下用的还是
-     旧值。R41 只给 #mtModel 打了个补丁；这里做成统一判据——聚焦中或 dirty 一律不回填，
+     旧值。旧代码只给单个输入框打过补丁；这里做成统一判据——聚焦中或 dirty 一律不回填，
      保存成功才清 dirty（保存失败就保持 dirty，宁可不再回填也不丢用户的输入）。 */
   var DIRTY = Object.create(null);       // 控件 id → 有未落盘的编辑
   var PENDING = Object.create(null);     // 控件 id → 进行中的保存 Promise
@@ -57,8 +57,6 @@
   function markDirty(el) { if (el && el.id) DIRTY[el.id] = true; }
   function clearDirty(el) { if (el && el.id) delete DIRTY[el.id]; }
 
-  /* 保存单个设置项（6 个同步字段 + 4 个设置开关共用一份实现）。
-     记下 Promise 是为了"点同步前先把路径落盘"——服务端 /api/sync/run 读的是已保存设置。 */
   function applyLibAspect(v) {
     document.documentElement.style.setProperty(
       "--lib-aspect", v === "4:3" ? "4 / 3" : "16 / 9"
@@ -67,6 +65,8 @@
       if (typeof layoutLibGrid === "function") layoutLibGrid();
     });
   }
+  /* 保存单个设置项（DLNA、设备、主题等共用一份实现）。记下 Promise 便于
+     等待可能尚未完成的同键保存；同键写入串行化，避免后写覆盖先写。 */
   function saveSetting(id, key, value, onDone) {
     var body = {};
     body[key] = value;
@@ -78,8 +78,8 @@
     }).then(function (r) {
       if (r && r.ok) clearDirty(document.getElementById(id));
       else if (r && r.error) {
-        // 保存失败必须让用户看见并保持 dirty：dirty 没清，runSync 的落盘闸门
-        // 会拒绝按"屏幕上的值"开工；此前失败被当成成功，同步会拿未保存的目录跑。
+        // 保存失败必须让用户看见并保持 dirty：dirty 没清，下一次轮询就不会
+        // 按旧值回填、覆盖用户刚改的输入。
         // 网络失败由 api() 统一 toast（同 addRoots 口径），这里只报服务端明确拒绝。
         toast("设置保存失败", r.error, "err");
       }
@@ -88,9 +88,6 @@
     });
     PENDING[id] = p;
     return p;
-  }
-  function flushSettings(ids) {
-    return Promise.all(ids.map(function (id) { return PENDING[id] || Promise.resolve(); }));
   }
 
   /* pywebview JS 桥是否就绪（浏览器里直接开页面时没有） */
@@ -179,50 +176,13 @@
       next.classList.add("enter");
     }
     content.scrollTop = 0;
-    /* 分段控件与 canvas 在隐藏页里量不到尺寸（getBoundingClientRect 全是 0），
-       所以每次页面显示后都要重新摆一次；等一帧让 display 生效。 */
-    requestAnimationFrame(function () { placeAllSegs(); });
     requestAnimationFrame(function () { redrawPresetWaves(); });   // 切页后按新尺寸重画
   }
   nav.addEventListener("click", function (e) {
     var btn = e.target.closest("button[data-page]");
     if (btn) showPage(btn.getAttribute("data-page"));
   });
-  window.addEventListener("resize", function () { moveIndicator(activeNavBtn()); placeAllSegs(); });
-
-  /* ---------------------------------------------------------- 分段控件 */
-  var segs = [];   // 已注册的分段控件，字体加载完/窗口缩放时统一重新摆位
-  function initSeg(segId, thumbId, onPick) {
-    var seg = document.getElementById(segId), thumb = document.getElementById(thumbId);
-    if (!seg || !thumb) return;
-    var ctl = { seg: seg, thumb: thumb };
-    segs.push(ctl);
-
-    ctl.place = function (btn) {
-      if (!btn) return;
-      /* 绝对定位子元素的 left:0/top:0 落在**内边距盒**上（边框内侧），
-         所以位移要减掉**边框宽度**而不是内边距。减错的话滑块会整体偏掉
-         一个边框宽（实测偏 2px），而且这种偏差肉眼几乎看不出来。 */
-      var cs = getComputedStyle(seg);
-      var padT = parseFloat(cs.paddingTop) || 0;
-      var bl = seg.clientLeft || 0, bt = seg.clientTop || 0;
-      var r = btn.getBoundingClientRect(), pr = seg.getBoundingClientRect();
-      thumb.style.width = r.width + "px";
-      thumb.style.height = Math.max(0, seg.clientHeight - padT * 2) + "px";
-      thumb.style.transform = "translate(" + (r.left - pr.left - bl) + "px," + (r.top - pr.top - bt) + "px)";
-    };
-
-    seg.addEventListener("click", function (e) {
-      var b = e.target.closest("button");
-      if (!b) return;
-      $$("button", seg).forEach(function (x) { x.setAttribute("aria-selected", x === b ? "true" : "false"); });
-      ctl.place(b);
-      if (onPick) onPick(b);
-    });
-    var cur = $('button[aria-selected="true"]', seg) || $("button", seg);
-    if (cur) { cur.setAttribute("aria-selected", "true"); ctl.place(cur); }
-  }
-  function placeAllSegs() { segs.forEach(function (c) { c.place($('button[aria-selected="true"]', c.seg)); }); }
+  window.addEventListener("resize", function () { moveIndicator(activeNavBtn()); });
 
   /* ---------------------------------------------------------- 主题 / 动效 */
   /* 主题固定浅色（redesign 后的既定设计：切换按钮已隐藏、内联脚本与 boot 均
@@ -284,14 +244,7 @@
     else if (d.running) setPill($("#pillDlna"), "on", "DLNA 运行中");
     else setPill($("#pillDlna"), "", "DLNA 已停止");
 
-    var sub = st.subtitle || {};
-    if (sub.status === "ready") setPill($("#pillSub"), "on", "字幕服务就绪");
-    else if (sub.status === "loading") setPill($("#pillSub"), "busy", "字幕服务加载中");
-    else if (sub.status === "error") setPill($("#pillSub"), "", "字幕服务异常");
-    else setPill($("#pillSub"), "", "字幕服务已停止");
-
     var g = st.gpu || {};
-    updateVramEstimate(st);
     var gpuPct = g.total_mb ? (g.used_mb / g.total_mb * 100) : 0;
     setPill($("#pillGpu"), g.used_mb ? (gpuPct >= 85 ? "busy" : "on") : "", "GPU " + (g.used_mb ? Math.round(gpuPct) + "%" : "—"));
 
@@ -300,15 +253,6 @@
     railD.className = "rail-node" + (d.starting ? " busy" : d.running ? " on" : "");
     $("#railDlnaD").textContent = d.running ? (d.url || "") : (d.starting ? "启动中…" : (d.error || "未启动"));
     $("#railDlnaU").textContent = d.running ? ((d.roots || []).length + " 个媒体根") : "";
-
-    var railS = $("#railSub");
-    railS.className = "rail-node" + (sub.status === "loading" ? " busy" : sub.status === "ready" ? " on" : "");
-    $("#railSubD").textContent =
-      sub.status === "ready" ? ("PID " + sub.pid + " · :" + sub.port) :
-      sub.status === "loading" ? "正在加载模型…" :
-      sub.status === "error" ? (sub.error || "异常") : "未启动";
-    var _subModel = sub.health ? String(sub.health.asr_model || "") : "";
-    $("#railSubM").textContent = _subModel ? _subModel.split(/[\\/]/).pop() : "";
 
     var railG = $("#railGpu");
     railG.className = "rail-node" + (g.used_mb ? (gpuPct >= 85 ? " busy" : " on") : "");
@@ -360,54 +304,6 @@
     renderRoots(d.roots || []);
     renderDlnaLogs(d.logs || []);
 
-    /* ---- 字幕页 ---- */
-    setBadge($("#subBadge"), sub.status === "ready" ? "ok" : sub.status === "loading" ? "warn" : sub.status === "error" ? "err" : "",
-      sub.status === "ready" ? "就绪" : sub.status === "loading" ? "加载中" : sub.status === "error" ? "错误" : "已停止");
-    $("#subSub").textContent = sub.status === "ready"
-      ? ("运行中 · PID " + sub.pid)
-      : sub.status === "loading" ? "正在加载模型…"
-      : sub.status === "error" ? (sub.error || "异常")
-      : "未启动";
-    $("#subLoadBar").style.display = sub.status === "loading" ? "" : "none";
-    var h = sub.health || {};
-    $("#subModel").textContent = h.asr_model ? String(h.asr_model).split(/[\\/]/).pop() : "—";
-    $("#subDevice").textContent = h.device || "—";
-    $("#subMt").textContent = h.translate_backend || "—";
-    /* 空闲回收透明化：让"服务为什么自己停了"看得见——最近一次识别请求的时间
-       与自动回收规则（头显退出字幕不通知 PC，回收靠服务端空闲计时） */
-    var idleEl = $("#subIdle");
-    if (idleEl) {
-      var idleMin = h.idle_release_min;
-      var txt = (idleMin != null && idleMin > 0)
-        ? ("空闲 " + idleMin + " 分钟无识别请求即自动回收显存")
-        : "空闲回收：已关闭";
-      if (h.last_req_ts) {
-        var ago = Math.max(0, Math.floor(Date.now() / 1000 - h.last_req_ts));
-        txt += " · 最近活动 " + (ago < 60 ? ago + " 秒前" : Math.floor(ago / 60) + " 分钟前");
-      }
-      idleEl.textContent = txt;
-    }
-    // 当前实际生效的识别引擎（/health 的 asr_backend）。显示"实际"而不是"配置"：
-    // 选了 Whisper 但模型缺失回落 Qwen3 时，这里必须能看出来（与选择器不一致即异常）
-    if ($("#subAsr")) {
-      var ab = String(h.asr_backend || "").toLowerCase();
-      $("#subAsr").textContent = ab === "whisper" ? "Whisper（kotoba）"
-        : ab === "audiocpp" ? "Qwen3（audio.cpp）"
-        : (h.asr_backend || "—");
-    }
-
-    /* 8756 上挂着别人的服务（上次强杀宿主留下的残留）：必须显式告警。
-       它加载的是启动时的旧配置，用户改了模型/后端却不生效，光看界面完全看不出来。 */
-    var fn = $("#subForeignNotice");
-    if (fn) {
-      var fp = sub.foreignPid;
-      fn.style.display = fp ? "" : "none";
-      if (fp) $("#subForeignMsg").textContent = "字幕服务被残留的旧进程占用（PID " + fp + "），点「结束并重启」恢复";
-    }
-
-    /* ---- 设备同步页 ---- */
-    renderSync(st.sync || {});
-
     /* ---- 设置页 ---- */
     $("#aboutIp").textContent = (st.host && st.host.lan_ip) || "—";
     $("#aboutPort").textContent = (st.host && st.host.port) || "—";
@@ -452,123 +348,14 @@
     inner.scrollTop = 1e6;
   }
 
-  /* ---------------------------------------------------------- 设备同步 */
-  var SY = { kind: "script", devices: [] };
-
-  function renderSync(sy) {
-    var connected = !!sy.connected;
-    setBadge($("#syncDevBadge"), connected ? "ok" : "", connected ? "已连接" : "未连接");
-    $("#syncDevSub").textContent = connected
-      ? ("已连接 · " + (sy.serial || ""))
-      : "未连接 · 请先扫描并连接 Quest";
-
-    if (!busyEditing($("#syncForce"))) $("#syncForce").checked = !!sy.force_full;
-    if (!busyEditing($("#syncDelete"))) $("#syncDelete").checked = !!sy.delete_extra;
-
-    var slots = sy.slots || {};
-    ["script", "video"].forEach(function (kind) {
-      var s = slots[kind] || {};
-      var cap = kind === "script" ? "Script" : "Video";
-      var badge = $("#sync" + cap + "Badge");
-      setBadge(badge, s.busy ? "warn" : s.result ? "ok" : s.error ? "err" : "",
-        s.busy ? "同步中" : s.result ? "已完成" : s.error ? "失败" : "待命");
-      var local = $("#sync" + cap + "Local"), dev = $("#sync" + cap + "Device");
-      if (local && !busyEditing(local)) local.value = s.local_folder || "";
-      if (dev && !busyEditing(dev)) dev.value = s.device_folder || "";
-      var res = $("#sync" + cap + "Result");
-      if (res) {
-        if (s.busy) res.textContent = "正在同步…";
-        else if (s.error) res.textContent = "错误：" + s.error;
-        else if (s.result) res.textContent = "本地 " + s.result.local + " · 设备 " + s.result.device + " · 本次推送 " + s.result.pushed;
-        else res.textContent = "尚未同步";
-      }
-      var runBtn = $("#syncRun" + cap);
-      if (runBtn) runBtn.disabled = !!s.busy;
-    });
-    // 日志框只显示当前选中类型
-    var cur = slots[SY.kind] || {};
-    renderSyncLogs(cur.logs || []);
-  }
-  var lastSyncLogSig;
-  function renderSyncLogs(logs) {
-    // 同 renderDlnaLogs：封顶后长度恒定，签名必须带上最后一条内容
-    var sig = logs.length + "|" + (logs[logs.length - 1] || "");
-    if (sig === lastSyncLogSig) return;
-    lastSyncLogSig = sig;
-    var inner = $("#syncLogInner");
-    if (!logs.length) { inner.innerHTML = '<div class="empty">暂无同步日志</div>'; return; }
-    inner.innerHTML = logs.map(function (l) {
-      var cls = /失败|错误|error/i.test(l) ? "err" : /====|警告/i.test(l) ? "warn" : "ok";
-      return '<div class="' + cls + '">' + esc(l) + "</div>";
-    }).join("");
-    inner.scrollTop = 1e6;
-  }
-
-  function renderDeviceList(devices, keepSerial) {
-    var sel = $("#syncDeviceSel");
-    if (!sel) return;
-    if (!devices.length) { sel.innerHTML = '<option value="">未发现设备</option>'; return; }
-    sel.innerHTML = devices.map(function (d) {
-      var label = d.serial + (d.model ? " · " + d.model : "") + (d.usb ? " · USB" : "");
-      return '<option value="' + esc(d.serial) + '">' + esc(label) + "</option>";
-    }).join("");
-    if (keepSerial) sel.value = keepSerial;
-  }
-
-  function scanDevices(notify) {
-    return api("/api/sync/devices", "POST", {}).then(function (r) {
-      SY.devices = r.devices || [];
-      renderDeviceList(SY.devices, "");
-      if (notify) {
-        if (!r.ok) toast("扫描失败", r.error || "adb 不可用", "err");
-        else toast(SY.devices.length ? "发现 " + SY.devices.length + " 台设备" : "未发现设备", "");
-      }
-      return r;
-    });
-  }
-
-  function runSync(kind) {
-    SY.kind = kind;
-    lastSyncLogSig = undefined;   // 强制重绘（类型切换/新一轮同步）
-    var cap = kind === "script" ? "Script" : "Video";
-    var btn = $("#syncRun" + cap);
-    if (btn) btn.disabled = true;
-    // 先把这一类别的路径/开关落盘，再发起同步：服务端是按**已保存设置**取的目录，
-    // 不等待就 /api/sync/run 会用上一次的旧路径去同步（用户看着新路径、实际同步旧目录）。
-    var ids = ["sync" + cap + "Local", "sync" + cap + "Device", "syncForce", "syncDelete"];
-    flushSettings(ids).then(function () {
-      // 有保存失败的项就别开工：此时屏幕上的值和真正会执行的目录不一致，
-      // 硬跑下去等于"按用户没确认过的路径"同步（甚至删除多余文件）。
-      var stuck = ids.filter(function (id) { return DIRTY[id] === true; });
-      if (stuck.length) {
-        if (btn) btn.disabled = false;
-        toast("设置未保存成功", "路径可能无效，请确认后再同步", "err");
-        return;
-      }
-      api("/api/sync/run", "POST", { kind: kind }).then(function (r) {
-        if (!r.ok) {
-          if (btn) btn.disabled = false;
-          toast("无法开始同步", r.error || "", "err");
-          return;
-        }
-        toast("开始同步", kind === "script" ? "脚本" : "视频");
-        poll(true);
-      });
-    });
-  }
-
   function syncSettingsUI() {
     var s = S.settings;
     // 开关也要过护栏：点一下 → change 发 POST → 在它返回之前，本轮 /api/state
     // 带回来的还是旧值，无护栏回填会让开关"自己弹回去"再跳回来。
     if (!busyEditing($("#setDlnaAuto"))) $("#setDlnaAuto").checked = !!s.dlna_auto_start;
-    if (!busyEditing($("#setSubAuto"))) $("#setSubAuto").checked = !!s.subtitle_auto_start;
     if (!busyEditing($("#setCloseTray"))) $("#setCloseTray").checked = !!s.close_to_tray;
     if (!busyEditing($("#setStartMin"))) $("#setStartMin").checked = !!s.start_minimized;
     if (!busyEditing($("#setAutoStart"))) $("#setAutoStart").checked = !!s.launch_on_boot;
-    // 注意：这里**不能**碰 #mtModel —— 它的值只归 loadSubtitleConfig 填。
-    // 旧代码每秒轮询都把输入框清空，用户点保存（mousedown 已失焦）时读到的
-    // 就是空串，把配置里已保存的模型名覆盖成 ""。
     // 首次拉到设置后应用持久化的主题 / 动画强度
     if (!S.themeApplied) {
       S.themeApplied = true;
@@ -597,246 +384,6 @@
       return '<div class="row flush"><div class="grow"><div class="name mono">' + esc(p) + '</div></div>' +
              '<button class="btn ghost" data-del-libroot="' + esc(p) + '">移除</button></div>';
     }).join("");
-  }
-
-  /* ---------------------------------------------------------- 字幕配置 / 术语表 */
-  /* 本地翻译模型下拉：列表来自 /api/subtitle/models（安装目录 models\ 下的 GGUF）。
-     进程内缓存一份；当前配置值不在列表里（手动改过 config）时补一个「当前」项，
-     绝不静默改掉用户的配置。 */
-  /* 显存估算（R66）：服务端按当前档位估算 + 宿主 NVML 实际空闲，给出推荐提示 */
-  function updateVramEstimate(st) {
-    var el = $("#vramEstimate");
-    if (!el) return;
-    var ve = (st && st.subtitle && st.subtitle.health && st.subtitle.health.vram_estimate) || null;
-    var gpu = (st && st.gpu) || {};
-    if (!ve || !ve.total_mb) { el.textContent = ""; return; }
-    var totalGb = (ve.total_mb / 1024).toFixed(1);
-    var freeMb = gpu.total_mb ? Math.max(0, gpu.total_mb - gpu.used_mb) : 0;
-    var freeGb = (freeMb / 1024).toFixed(1);
-    var tip = "预计显存占用 ≈ " + totalGb + " GB（转录 " + (ve.asr_mb / 1024).toFixed(1)
-      + " + 翻译 " + (ve.mt_active_mb / 1024).toFixed(1) + " + 运行时）；显存共 "
-      + ((gpu.total_mb || 0) / 1024).toFixed(1) + " GB，当前空闲约 " + freeGb + " GB。";
-    if (freeMb >= ve.total_mb) tip += " 当前档位可流畅运行。";
-    else tip += " ⚠ 空闲显存低于该档位预估，建议降低转录/翻译档位。";
-    el.textContent = tip;
-  }
-
-  function renderLocalModelSelect(current, currentEn) {
-    var sel = $("#mtLocalModel");
-    var selEn = $("#mtLocalModelEn");
-    if (!sel) return;
-    function paint(models) {
-      function fill(select, cur) {
-        select.innerHTML = "";
-        (models || []).forEach(function (m) {
-          var o = document.createElement("option");
-          o.value = m.path;
-          o.textContent = m.name;
-          select.appendChild(o);
-        });
-        if (cur && !(models || []).some(function (m) { return m.path === cur; })) {
-          var o = document.createElement("option");
-          o.value = cur;
-          o.textContent = "（当前）" + String(cur).split("/").pop().replace(/\.gguf$/i, "");
-          select.appendChild(o);
-        }
-        select.value = cur || (models && models[0] ? models[0].path : "");
-      }
-      fill(sel, current);
-      fill(selEn, currentEn);
-      var st = S.lastState;
-      updateVramEstimate(st);
-    }
-    if (S.localModels && S.localModels.length) { paint(S.localModels); return; }
-    api("/api/subtitle/models").then(function (r) {
-      // R103 复核：失败不得写缓存（空数组为真值会把下拉毒化整个会话，只剩
-      // "（当前）"兜底项且永不重试）——失败置 null，下次调用重新拉取。
-      S.localModels = (r && r.ok) ? (r.models || []) : null;
-      paint(S.localModels || []);
-    });
-  }
-
-  /* 识别模型下拉（R72）：选项来自 /api/subtitle/asr-models（服务端扫描 models\
-     下支持格式），本地没有的模型不出现在选项里。 */
-  function fillAsrModelSelect(current) {
-    var sel = $("#asrModel");
-    if (!sel) return;
-    api("/api/subtitle/asr-models").then(function (r) {
-      if (busyEditing(sel)) return;
-      var models = (r && r.ok) ? (r.models || []) : [];
-      sel.innerHTML = "";
-      models.forEach(function (m) {
-        var o = document.createElement("option");
-        o.value = m.value;
-        o.textContent = m.name;
-        sel.appendChild(o);
-      });
-      sel.value = models.some(function (m) { return m.value === current; }) ? current : "";
-      S.asrModelPrev = sel.value;
-    });
-  }
-
-  /* ---------- 模型下载：识别 / 翻译模型缺什么下什么（走 hf-mirror，宿主负责） ---------- */
-  var MODEL_NAMES = {
-    "vision-module": "AI 实时识别模块（边播边推理）",
-    "audiocpp-runtime": "识别运行时 · audio.cpp（CPU）",
-    "qwen3-asr": "识别模型 · Qwen3-ASR-0.6B",
-    "llama-runtime": "翻译运行时 · llama.cpp（CUDA）",
-    "audiocpp-cuda": "识别运行时 · CUDA（需 NVIDIA 显卡）",
-    "qwen3-asr-0.6b": "识别模型 · Qwen3-ASR-0.6B（显存约 1.3GB）",
-    "qwen3-asr-1.7b": "识别模型 · Qwen3-ASR-1.7B（显存约 3.6GB，转录质量更高）",
-    "sakura-7b": "翻译模型 · Sakura-7B（日语，显存约 4.4GB，翻译质量更好）",
-    "sakura-1.5b": "翻译模型 · Sakura-1.5B（日语，显存约 1.4GB，低显存推荐）",
-    "hymt2-7b": "翻译模型 · Hy-MT2-7B（英语，显存约 4.7GB，翻译质量更好）",
-    "hymt2-1.8b": "翻译模型 · Hy-MT2-1.8B（英语，显存约 1.2GB，低显存推荐）"
-  };
-  var modelPollTimer = 0;
-  var modelPollFails = 0;
-  function loadModels() {
-    api("/api/models/catalog").then(function (r) {
-      // R103 复核：失败不再直接 return（那会跳过末尾的重排 setTimeout，轮询链
-      // 一次失败即永久停摆、下载进度冻结）——连续失败限速重试，成功即恢复。
-      if (!r || !r.ok) {
-        modelPollFails += 1;
-        if (modelPollFails <= 20) modelPollTimer = setTimeout(loadModels, 5000);
-        return;
-      }
-      modelPollFails = 0;
-      var box = $("#modelDl");
-      if (!box) return;
-      box.innerHTML = "";
-      var busy = false;
-      // AI 实时识别模块属于“视频联动/AI 识别”，不是字幕依赖，不在字幕页展示
-      (r.items || []).filter(function (m) { return m.role !== "vision-module"; }).forEach(function (m) {
-        var stTxt, btnTxt = "下载", canDl = false;
-        if (m.state === "downloading") { stTxt = "下载中 " + (m.pct || 0) + "%"; busy = true; }
-        else if (m.state === "error") { stTxt = "下载失败：" + (m.error || "未知错误"); btnTxt = "重试"; canDl = true; }
-        else if (m.installed) { stTxt = "已安装"; }
-        else { stTxt = "未安装 · 约 " + (m.size_gb || "?") + " GB"; canDl = true; }
-
-        var row = document.createElement("div");
-        row.className = "row flush";
-        var ig = document.createElement("div");
-        ig.className = "grow";
-        var nm = document.createElement("div");
-        nm.className = "name";
-        nm.textContent = MODEL_NAMES[m.id] || m.label || m.id;
-        var st = document.createElement("div");
-        st.className = "sub";
-        st.textContent = stTxt;
-        ig.appendChild(nm); ig.appendChild(st);
-        row.appendChild(ig);
-        if (canDl) {
-          var b = document.createElement("button");
-          b.className = "btn ghost";
-          b.textContent = btnTxt;
-          b.addEventListener("click", function () {
-            b.disabled = true;
-            api("/api/models/download", "POST", { id: m.id }).then(function (rr) {
-              if (rr && rr.ok) { loadModels(); }
-              else { b.disabled = false; toast("下载失败", (rr && rr.error) || "", "err"); }
-            });
-          });
-          row.appendChild(b);
-        }
-        box.appendChild(row);
-
-        // 下载完成 → 让相关控件同步（新模型立即可选 / GPU 后端自动启用可见）
-        if (m.state === "done" && !S.modelDoneSeen) S.modelDoneSeen = {};
-        if (m.state === "done" && (m.role === "translate" || m.role === "translate-model") && !S.modelDoneSeen[m.id]) {
-          S.modelDoneSeen[m.id] = true;
-          S.localModels = null;
-          loadSubtitleConfig({ onlyModels: true });   // F08：只刷新下拉，不覆盖用户输入
-        }
-        if (m.state === "done" && m.role === "asr-runtime" && !S.modelDoneSeen[m.id]) {
-          // R96：GPU 运行时下载完，服务端已自动切 cuda——整表刷新让「识别引擎」
-          // 下拉补出 GPU 项（loadSubtitleConfig 自带 dirty 护栏，不覆盖用户输入）
-          S.modelDoneSeen[m.id] = true;
-          loadSubtitleConfig();
-        }
-      });
-      clearTimeout(modelPollTimer);
-      if (busy) modelPollTimer = setTimeout(loadModels, 1500);
-    });
-  }
-
-  function loadSubtitleConfig(opts) {
-    var onlyModels = !!(opts && opts.onlyModels);
-    /* F08：两条护栏，缺一条就会静默吃掉用户没保存的输入。
-       ① 只刷新模型下拉的路径（模型下载完成时走这条）：新模型要立刻可选，但**绝不碰**
-          其余输入。此前那条路径直接整表重填——用户改到一半（比如正准备填云端 key），
-          下载一完成表单就被服务端旧值覆盖，他再点保存就把旧值写回去（以为配好了云端、
-          实际还在 local）。
-       ② 整表重填前先看 dirty：用户动过任何一个配置输入就不再覆盖（与 2.5s 补拉同一判据）。
-          传的是**当前下拉值**而不是配置值：新选项出现的同时保住用户的选择。 */
-    if (onlyModels) {
-      fillAsrModelSelect($("#asrModel") ? $("#asrModel").value : "");
-      renderLocalModelSelect($("#mtLocalModel") ? $("#mtLocalModel").value : "",
-                             $("#mtLocalModelEn") ? $("#mtLocalModelEn").value : "");
-      return;
-    }
-    if (S.subCfgDirty) return;
-    api("/api/subtitle/config").then(function (r) {
-      if (!r.ok) return;
-      var c = r.config || {};
-      var asr = c.asr || {}, tr = c.translate || {};
-      /* 识别引擎下拉已删（R97）：引擎固定 Qwen3（audiocpp），且只跑 GPU——
-         gpu\ 运行时缺失时服务端直接报错提示下载，无 CPU 选项/回退。 */
-      /* 识别模型下拉（R72）：只列 models\ 下实际存在的 qwen3_asr 模型，本地
-         没有的不出现；配置指向的模型不在列表时保持空选，不静默改配置。 */
-      fillAsrModelSelect(String((asr.audiocpp || {}).model || ""));
-      // 兜底必须与 index.html 里 <select> 的首项一致（local）。写成 "ollama" 的话，
-      // 配置里 backend 为空时会把选择器指向 Ollama，用户一保存就把后端切成
-      // 本地根本没在跑的 Ollama（翻译整条挂掉）。
-      $("#mtBackend").value = tr.backend || "local";
-      var ollama = tr.ollama || {};
-      $("#mtModel").value = ollama.model || "";
-      $("#mtBase").value = ollama.base_url || "";
-      /* 本地 llama.cpp：下拉选模型（数据来自 /api/subtitle/models）。
-         英语模型（model_by_lang.en）必须回填进第二个下拉——此前从不回填，
-         保存时会把下拉的"列表首项回退值"当成用户选择写进 model_by_lang.en，
-         英语片从此被路由到错误模型。同时记下配置里 en 的原始状态（有没有非空值）
-         与"用户动过英语下拉没有"，保存时据此决定写不写 model_by_lang。 */
-      var loc = tr.local || {};
-      var enFromCfg = (loc.model_by_lang || {}).en;
-      /* 空串按"没配"算：translate_engine 的 or 链同样把空串当缺失走回退；
-         把空串当"已有"会让二次保存把下拉首项回退值写进 en，复现 F10。 */
-      S.mtLocalEnFromCfg = enFromCfg ? String(enFromCfg) : null;
-      S.mtLocalEnTouched = false;
-      renderLocalModelSelect(loc.model || "", S.mtLocalEnFromCfg || "");
-      /* 云端：标准 OpenAI 兼容（base_url + model + key），key 不回明文，只显示尾号 */
-      var oa = tr.openai || {};
-      $("#mtCloudBase").value = oa.base_url || "";
-      $("#mtCloudModel").value = oa.model || "";
-      $("#mtCloudKey").value = "";
-      /* 空闲回收显存（server.idle_release_min，分钟；0=永不）。配置缺这个键时
-         按发运默认 5 分钟回填，不能让下拉停在第一项假装是用户选的 */
-      var idleSel = $("#subIdleRelease");
-      if (idleSel && !busyEditing(idleSel)) {
-        var idleVal = (c.server || {}).idle_release_min;
-        idleVal = (idleVal == null ? 5 : Number(idleVal));
-        idleSel.value = String(idleVal);
-        if (idleSel.selectedIndex < 0 || idleSel.value !== String(idleVal)) {
-          // 配置里的值不在预设档位（手改过 config）：如实显示成一个额外选项
-          var opt = document.createElement("option");
-          var label = idleVal === 0 ? "永不" : (idleVal < 1 ? (idleVal * 60) + " 秒" : idleVal + " 分钟");
-          opt.value = String(idleVal);
-          opt.textContent = label;
-          idleSel.appendChild(opt);
-          idleSel.value = String(idleVal);
-        }
-        S.subIdlePrev = idleSel.value;   // 保存失败时弹回基准
-      }
-      syncMtGroups();
-    });
-  }
-  /* 三套后端（本地 llama.cpp / 云端 OpenAI 兼容 / 本地 Ollama）参数完全不同，
-     平铺在一起既乱又容易填错 —— 只显示当前选中的那一组。 */
-  function syncMtGroups() {
-    var sel = $("#mtBackend").value;
-    Array.prototype.forEach.call(document.querySelectorAll("[data-mt-group]"), function (g) {
-      g.style.display = (g.getAttribute("data-mt-group") === sel) ? "" : "none";
-    });
   }
 
   /* ---------------------------------------------------------- 事件绑定 */
@@ -1066,169 +613,6 @@
       if (!v || v === "—") return;
       copyText(v, this);
     });
-    /* 字幕服务 */
-    $("#subStart").addEventListener("click", startSub);
-    $("#subStop").addEventListener("click", function () {
-      api("/api/subtitle/stop", "POST", {}).then(function (r) {
-        r = r || {};
-        if (r.stopped) toast("字幕服务已停止", "模型内存已释放");
-        else toast("字幕服务本来就没在运行", r.error || "", "warn");
-        poll(true);
-      });
-    });
-    $("#mtBackend").addEventListener("change", syncMtGroups);
-    $("#saveMt").addEventListener("click", function () {
-      /* model_by_lang.en：配置里本来就有 → 无条件回写当前选择；配置里没有 →
-         只有用户真的动过英语下拉才写。否则会把 fill() 的"空值回退到列表首项"
-         当成用户选择存进配置，把英语路由覆盖成错误模型（F10）。 */
-      var localSave = { model: $("#mtLocalModel").value };
-      if (S.mtLocalEnFromCfg != null || S.mtLocalEnTouched) {
-        localSave.model_by_lang = { en: $("#mtLocalModelEn").value };
-      }
-      var body = {
-        translate: {
-          backend: $("#mtBackend").value,
-          local: localSave,
-          openai: {
-            base_url: $("#mtCloudBase").value,
-            model: $("#mtCloudModel").value
-          },
-          ollama: { model: $("#mtModel").value, base_url: $("#mtBase").value }
-        }
-      };
-      /* key 只在真的填了才提交（留空表示沿用已保存的，避免把掩码写回配置） */
-      var k = $("#mtCloudKey").value.trim();
-      if (k) body.translate.openai.api_key = k;
-      api("/api/subtitle/config", "POST", body).then(function (r) {
-        if (r.ok) {
-          /* 保存成功后表单与服务端一致了，清掉 dirty（F08）：否则"用户动过"这个标记
-             会一直为真，后续所有自动回填（含 2.5s 补拉）永久让路。 */
-          S.subCfgDirty = false;
-          toast("翻译设置已保存", "字幕服务正在重启以加载新模型", "ok");
-          restartSubForConfig();
-        } else {
-          toast("保存失败", r.error || "", "err");
-        }
-      });
-    });
-    $("#testMt").addEventListener("click", function () {
-      var box = $("#mtTestResult");
-      box.style.display = "";
-      box.className = "notice top-3";
-      box.textContent = "测试中…（云端首字可能要十几秒）";
-      api("/api/subtitle/translate-test", "POST", {}).then(function (r) {
-        r = r || {};
-        var lines = [(r.ok ? "✅ 通过" : "❌ 未通过") +
-          "  后端=" + (r.backend || "?") +
-          "  用时=" + (r.ms != null ? r.ms + "ms" : "?")];
-        if (r.describe) lines.push("配置：" + r.describe);
-        if (r.text) lines.push("原文：" + r.text);
-        if (r.raw) lines.push("直连译文：" + r.raw);
-        if (r.raw_error) lines.push("直连错误：" + r.raw_error);
-        if (r.pipeline) lines.push("管线译文：" + r.pipeline);
-        if (r.pipeline_error) lines.push("管线错误：" + r.pipeline_error);
-        if (r.error) lines.push("错误：" + r.error);
-        box.className = "notice top-3" + (r.ok ? "" : " warn");
-        box.innerHTML = lines.map(function (s) { return "<div>" + esc(s) + "</div>"; }).join("");
-      });
-    });
-    /* 识别模型/引擎即改即存（失败弹回上一个值）；其余识别参数不进界面 */
-    $("#asrModel").addEventListener("change", function () {
-      var sel = this, val = sel.value, prev = S.asrModelPrev || "";
-      if (!val || val === prev) return;
-      api("/api/subtitle/config", "POST", { asr: { audiocpp: { model: val } } }).then(function (r) {
-        if (r.ok) {
-          S.asrModelPrev = val;
-          toast("识别模型已保存", "字幕服务正在重启以加载 " + (sel.options[sel.selectedIndex] || {}).text, "ok");
-          restartSubForConfig();
-        } else {
-          sel.value = prev;
-          toast("保存失败", r.error || "", "err");
-        }
-      });
-    });
-    /* 空闲回收显存：改完即时生效（字幕服务在跑就自动重启加载新时长） */
-    $("#subIdleRelease").addEventListener("change", function () {
-      var sel = this, prev = S.subIdlePrev != null ? S.subIdlePrev : "5";
-      var v = Number(sel.value);
-      api("/api/subtitle/config", "POST", { server: { idle_release_min: v } }).then(function (r) {
-        if (r.ok) {
-          S.subIdlePrev = sel.value;
-          toast("已保存", v > 0 ? ("空闲 " + (v < 1 ? (v * 60) + " 秒" : v + " 分钟") + "自动回收显存")
-                              : "空闲回收已关闭", "ok");
-          restartSubForConfig();
-        } else {
-          sel.value = prev;
-          toast("保存失败", r.error || "", "err");
-        }
-      });
-    });
-
-    /* 设备同步 */
-    $("#syncDevices").addEventListener("click", function () { scanDevices(true); });
-    $("#syncConnect").addEventListener("click", function () {
-      var serial = $("#syncDeviceSel").value;
-      if (!serial) { toast("请先扫描并选择设备", "", "warn"); return; }
-      api("/api/sync/connect", "POST", { serial: serial }).then(function (r) {
-        if (r.ok) { toast("设备已连接", serial); poll(true); }
-        else toast("连接失败", r.error || "", "err");
-      });
-    });
-    $("#syncDisconnect").addEventListener("click", function () {
-      api("/api/sync/disconnect", "POST", {}).then(function (r) {
-        if (r && r.ok) toast("已断开设备");
-        else toast("断开失败", (r && r.error) || "", "err");
-        poll(true);
-      });
-    });
-    $("#syncRunScript").addEventListener("click", function () { runSync("script"); });
-    $("#syncRunVideo").addEventListener("click", function () { runSync("video"); });
-    $("#syncForce").addEventListener("change", function () {
-      markDirty(this);
-      saveSetting("syncForce", "sync_force_full", this.checked);
-    });
-    $("#syncDelete").addEventListener("change", function () {
-      markDirty(this);
-      saveSetting("syncDelete", "sync_delete_extra", this.checked);
-      if (this.checked) toast("将删除设备上多余文件", "请确认设备目录正确", "warn");
-    });
-    $("#syncScriptLocal").addEventListener("change", function () {
-      markDirty(this);
-      saveSetting("syncScriptLocal", "script_folder", this.value.trim());
-    });
-    $("#syncVideoLocal").addEventListener("change", function () {
-      markDirty(this);
-      saveSetting("syncVideoLocal", "video_folder", this.value.trim());
-    });
-    $("#syncScriptDevice").addEventListener("change", function () {
-      markDirty(this);
-      saveSetting("syncScriptDevice", "device_folder_script", this.value.trim());
-    });
-    $("#syncVideoDevice").addEventListener("change", function () {
-      markDirty(this);
-      saveSetting("syncVideoDevice", "device_folder_video", this.value.trim());
-    });
-    initSeg("syncLogSeg", "syncLogThumb", function (btn) {
-      SY.kind = btn.getAttribute("data-kind");
-      lastSyncLogSig = undefined;
-      poll(true);
-    });
-    // 目录选择（走 pywebview 原生对话框）
-    $$("[data-pick]").forEach(function (b) {
-      b.addEventListener("click", function () {
-        var inp = document.getElementById(b.getAttribute("data-pick"));
-        if (!inp) return;
-        if (!bridgeReady()) return;
-        window.pywebview.api.pick_folder(inp.value || "").then(function (r) {
-          if (r && r.ok) {
-            inp.value = r.path;
-            inp.dispatchEvent(new Event("change"));
-          } else if (r && r.error) {
-            toast("选择目录失败", r.error, "err");
-          }
-        }).catch(function (e) { toast("选择目录失败", String(e), "err"); });
-      });
-    });
 
     /* 自绘标题栏按钮：**绑定已在 bind() 开头**（关键绑定优先，见那里的说明）。
        这里只保留拖动区的 mousedown 拦截。 */
@@ -1253,10 +637,6 @@
     $("#setDlnaAuto").addEventListener("change", function () {
       markDirty(this);
       saveSetting("setDlnaAuto", "dlna_auto_start", this.checked);
-    });
-    $("#setSubAuto").addEventListener("change", function () {
-      markDirty(this);
-      saveSetting("setSubAuto", "subtitle_auto_start", this.checked);
     });
     $("#setCloseTray").addEventListener("change", function () {
       markDirty(this);
@@ -1338,24 +718,6 @@
     $("#qaDlnaStop").addEventListener("click", function () {
       api("/api/dlna/stop", "POST", {}).then(function () { toast("DLNA 已停止"); poll(true); });
     });
-    $("#qaSubStart").addEventListener("click", startSub);
-    $("#subReclaim").addEventListener("click", function () {
-      api("/api/subtitle/reclaim", "POST", {}).then(function (r) {
-        if (r.nothing) { toast("没有发现残留服务", "", "warn"); poll(true); return; }
-        toast(r.ok ? "已结束残留服务" : "回收失败",
-              r.error || (r.killed ? "PID " + r.killed + " 已结束，正在按当前配置重启" : ""),
-              r.ok ? "ok" : "err");
-        poll(true);
-      });
-    });
-    $("#qaSubStop").addEventListener("click", function () {
-      api("/api/subtitle/stop", "POST", {}).then(function (r) {
-        r = r || {};
-        if (r.stopped) toast("字幕服务已停止", "模型内存已释放");
-        else toast("字幕服务本来就没在运行", r.error || "", "warn");
-        poll(true);
-      });
-    });
 
     /* 按钮波纹 */
     document.addEventListener("pointerdown", function (e) {
@@ -1378,19 +740,6 @@
     btn.innerHTML = '<svg class="ic"><use href="#i-circle-check"/></svg>';
     btn.style.color = "var(--ok)";
     setTimeout(function () { btn.innerHTML = old; btn.style.color = ""; }, 1200);
-  }
-
-  /* 字幕设置改动后自动重启字幕服务（R55）：模型/引擎都是启动期加载的常驻进程，
-     只保存不重启的话界面显示"已切换"、实际还跑着旧模型（实测 7B→1.5B 不重启
-     显纹丝不动，用户以为切了）。没在跑就不用重启，下次启动自然用新配置。 */
-  function restartSubForConfig() {
-    var st = (S.state && S.state.subtitle || {}).status;
-    if (st !== "ready" && st !== "loading" && st !== "error") return;
-    api("/api/subtitle/stop", "POST", {}).then(function () {
-      setTimeout(function () {
-        api("/api/subtitle/start", "POST", {}).then(function () { poll(true); });
-      }, 800);   // 等端口完全释放（stop 的 taskkill 是同步的，留点余量）
-    });
   }
 
   /* R125 修复（全项目审查中危）：#dlnaPort 一直没接 markDirty——回填判据
@@ -1423,15 +772,9 @@
       });
     });
   }
-  function startSub() {
-    api("/api/subtitle/start", "POST", {}).then(function (r) {
-      toast(r.ok ? "字幕服务正在启动" : "启动失败", r.error || "首次加载模型约 3~10s", r.ok ? "ok" : "err");
-      poll(true);
-    });
-  }
 
   /* ---------------------------------------------------------- 轮询 */
-  /* ---- 更新（R73）：状态渲染 + 弹窗。启动自动检查与手动检查共用一条状态流。 ---- */
+  /* ---- 更新（R73）：手动检查的状态渲染 + 弹窗。 ---- */
   function renderUpdate(st) {
     var u = st.update || {};
     var box = $("#updTitle"), desc = $("#updDesc"), act = $("#updAction");
@@ -1443,7 +786,7 @@
     else if (u.state === "available") { box.textContent = "发现新版本 v" + u.latest; desc.textContent = "当前 v" + (u.current || st.version || "?"); act.hidden = false; act.textContent = "下载更新"; }
     else if (u.state === "error") { box.textContent = "检查更新失败"; desc.textContent = u.error || "网络不可用"; act.hidden = true; }
     else if (u.state === "none") { box.textContent = "已是最新版本"; desc.textContent = "当前 v" + (u.current || st.version || "?"); act.hidden = true; }
-    else { box.textContent = "尚未检查"; desc.textContent = "应用启动时会自动检查一次"; act.hidden = true; }
+    else { box.textContent = "尚未检查"; desc.textContent = "点击“检查更新”手动检查"; act.hidden = true; }
     /* 弹窗全流程前台（R76）：下载中实时进度、不进后台，完成即转安装询问。
        F07 修复要点见下面各分支与 showUpdateModal 的按钮策略。 */
     if (u.state === "downloading") {
@@ -1496,7 +839,7 @@
         // 渲染异常绝不能吃掉后面的重排定时器：此前 render 抛一次异常，整条轮询链
         // 就永久停摆（数值冻结在最后一帧，只有切标签页或点按钮才能救回来）。
         try {
-          S.lastState = st;          // 此前只被读过从未赋值（updateVramEstimate 一直拿到 undefined）
+          S.lastState = st;          // 缓存最近一次 /api/state 快照，供更新检查/弹窗取 version、update
           render(st);
           renderUpdate(st);
         } catch (e) {
@@ -1670,14 +1013,6 @@
     api("/api/library/progress", "POST",
         { path: vlMed.path, pos: v.currentTime || 0, dur: v.duration });
   }
-  /* 播放器按钮：AI 识别开关（Win11 实时字幕已整体移除） */
-  document.addEventListener("click", function (ev) {
-    var t = ev.target;
-    if (!t || !t.closest) return;
-    if (t.closest("#vlAiScript") || t.closest("#vlAiScript2")) {
-      if (AIV.on) aivStop(); else aivStart();
-    }
-  });
   /* ---------- 播放器热力曲线（移植手机端 ScriptHeatmap.kt） ----------
      算法逐条对齐：
        · 每个动作段按 |Δpos|/dt 得速度(%/s)，均摊到它覆盖的像素列
@@ -1702,8 +1037,7 @@
     if (!actions || actions.length < 2 || !(durationSec > 0) || width < 4) return null;
     var durMs = durationSec * 1000;
     var acc = new Float64Array(width), cnt = new Int32Array(width);
-    // `/api/library/script` 返回的是 [at,pos] 数组；AI live 是 {at,pos} 对象。
-    // 两种都收（旧实现只认对象，导致脚本热力曲线/mini 条一直空白）。
+    // /api/library/script 返回 [at,pos] 数组；这里统一成 {at,pos} 对象。
     var pt = function (a) {
       return Array.isArray(a) ? { at: a[0], pos: a[1] } : a;
     };
@@ -1738,7 +1072,7 @@
   }
   var HEAT = { key: "", cols: null, w: 0, miniKey: "", miniCols: null };
   function heatActions() {
-    return AIV.liveActions || (vlHeatScript && vlHeatScript.actions) || null;
+    return (vlHeatScript && vlHeatScript.actions) || null;
   }
   /* 视频画面实际渲染矩形（移植手机端 Screens.kt computeVideoRectPx）：
      · fit(contain)：等比缩放，pillarbox/letterbox 黑边不覆盖
@@ -1789,8 +1123,7 @@
     var acts = heatActions();
     if (!acts || acts.length < 2) { g.clearRect(0, 0, w, h); return; }  /* 手机端: script==null 不显示 */
     if (window.MINI_HEATMAP === false) { g.clearRect(0, 0, w, h); return; }  /* 设置里关掉 */
-    var key = "mini|" + (vlMed.path || "") + "|" + Math.round(dur) + "|" + w + "|" +
-              (acts ? acts.length : 0) + "|" + (AIV.liveActions ? "ai" : "script");
+    var key = "mini|" + (vlMed.path || "") + "|" + Math.round(dur) + "|" + w + "|" + (acts ? acts.length : 0);
     if (HEAT.miniKey !== key) {
       HEAT.miniKey = key;
       HEAT.miniCols = buildHeatMask(acts, dur, w);
@@ -1826,7 +1159,7 @@
     var w = Math.max(4, Math.round(cv.clientWidth * (window.devicePixelRatio || 1)));
     var h = Math.max(4, Math.round(cv.clientHeight * (window.devicePixelRatio || 1)));
     var dur = v.duration || 0;
-    var acts = (SYNC && SYNC.live && SYNC.liveActions) ? SYNC.liveActions : heatActions();
+    var acts = heatActions();
     var key = (vlMed.path || "") + "|" + Math.round(dur) + "|" + w + "|" +
               (acts ? acts.length : 0);
     if (HEAT.key !== key) {
@@ -1852,67 +1185,6 @@
     g.globalAlpha = 1;
   }
 
-  /* ---------- AI 实时识别（边播边生成脚本 → 走现有 sync/tick 下发） ---------- */
-  var AIV = { on: false, state: "idle", coverage: 0, n: 0, pct: 0, err: "" };
-
-  /* 预热遮罩：暂停画面 + 明确进度提示（转码/加载/首批推理） */
-  function aivShowWarm(on) {
-    var box = $("#vlAiWarm");
-    if (!box) return;
-    box.hidden = !on;
-    if (!on) return;
-    var pct = AIV.pct || 0;
-    var bar = $("#vlAiWarmBar");
-    if (bar) bar.style.width = Math.max(2, Math.min(100, pct)) + "%";
-    var sub = $("#vlAiWarmSub");
-    if (sub) {
-      /* 阶段优先用引擎自己报的 note（"加载模型 / 转码 480p30 / 镜头切分 / 识别中"）——
-         只按百分比猜阶段会在转码期（coverage 恒 0）一直显示"正在识别画面 0%"，
-         用户分不清是在干活还是卡死。 */
-      var note = String(AIV.note || "");
-      if (AIV.state === "idle" || AIV.state === "warming") {
-        if (note) {
-          sub.textContent = note + (pct >= 1 ? "（已识别 " + pct.toFixed(1) + "%）" : "");
-        } else if (AIV.state === "idle") {
-          sub.textContent = "正在启动识别服务…";
-        } else {
-          sub.textContent = "正在准备（加载模型 / 转码视频）…";
-        }
-      } else {
-        sub.textContent = "正在识别画面（已识别 " +
-          (AIV.coverage / 1000).toFixed(0) + "s / " + pct.toFixed(1) + "%）…";
-      }
-    }
-    var hint = $("#vlAiWarmHint");
-    if (hint) {
-      hint.textContent = "预热完成后自动继续播放；也可点「取消」直接播放（无 AI 动作）";
-    }
-  }
-
-  function aivRender() {
-    var box = $("#vlAiVision"), txt = $("#vlAvText"), meta = $("#vlAvMeta"),
-        dot = $("#vlAvDot"), btn = $("#vlAiScript2");
-    // 实际按钮 id 是 vlAiScript2（旧 vlAiScript 已从页面移除）：激活态点亮
-    if (btn) btn.classList.toggle("on", AIV.on);
-    if (!box) return;
-    box.hidden = !AIV.on;
-    if (!AIV.on) return;
-    var label = {
-      idle: "AI 识别：未开始", warming: "AI 识别：预热中",
-      running: "AI 识别：跟随中", done: "AI 识别：全片完成", error: "AI 识别：出错"
-    }[AIV.state] || ("AI 识别：" + AIV.state);
-    if (txt) txt.textContent = label;
-    if (meta) {
-      meta.textContent = AIV.state === "warming"
-        ? ("已识别 " + (AIV.coverage / 1000).toFixed(0) + "s（" + AIV.pct + "%）")
-        : (AIV.n + " 个动作 · 已识别 " + (AIV.coverage / 1000).toFixed(0) + "s");
-    }
-    if (dot) {
-      dot.className = "vl-av-dot " +
-        (AIV.state === "error" ? "err" : AIV.state === "running" ? "ok" : "warm");
-    }
-  }
-
   /* 设置同步：mini 热力条开关（对齐手机端 miniHeatmapEnabled，默认开） */
   function miniHeatSync() {
     api("/api/state").then(function (r) {
@@ -1923,127 +1195,8 @@
   }
   miniHeatSync();
 
-  function aivPoll() {
-    if (!AIV.on) return;
-    api("/api/vision/state").then(function (r) {
-      if (!r || !r.ok) return;
-      AIV.state = r.engine_state || "idle";
-      AIV.coverage = r.coverage_ms || 0;
-      AIV.n = r.n_actions || 0;
-      AIV.pct = r.warmup_pct || 0;
-      AIV.err = r.error || "";
-      AIV.note = r.note || "";
-      aivRender();
-      /* 预热够了：撤遮罩 + 自动继续播放（用户不必盯着）。
-         必须覆盖到暂停位置/当前播放位置：播放一旦跑在识别覆盖前面，同步引擎
-         会因"时间超出动作表"一帧都不发（现场症状就是设备完全不动）。 */
-      var vNow = vlVid();
-      var headMs = vNow ? (vNow.currentTime || 0) * 1000 : (AIV.startAt || 0) * 1000;
-      var needMs = Math.max(3000, headMs + 1500);
-      if ((AIV.state === "running" || AIV.state === "done") && AIV.coverage >= needMs) {
-        aivShowWarm(false);
-        var v = vlVid();
-        if (v && v.paused) {
-          /* 不在第一次失败后锁死：只要还暂停就每 1.5s 重试一次。
-             WebView2 可能拒绝无手势的 play()，静音重试成功后恢复原静音状态。 */
-          var nowTry = Date.now();
-          if (!AIV._playTryAt || nowTry - AIV._playTryAt > 1500) {
-            AIV._playTryAt = nowTry;
-            var pTry = v.play();
-            if (pTry && pTry.catch) pTry.catch(function () {
-              var wasMuted = v.muted;
-              v.muted = true;
-              var pMute = v.play();
-              if (pMute && pMute.then) {
-                pMute.then(function () { v.muted = wasMuted; })
-                     .catch(function () { v.muted = wasMuted; });
-              }
-            });
-          }
-        }
-      } else if (AIV.state === "running" && vNow && !vNow.paused && headMs > AIV.coverage - 1500) {
-        /* 播放追上识别覆盖前沿：暂停缓冲，等识别追上来再继续。
-           识别速度目前慢于实时，不拦播放的话设备会停在"动作表之外"，看起来完全没动作。 */
-        try { vNow.pause(); } catch (e) {}
-        aivShowWarm(true);
-        var wsub0 = $("#vlAiWarmSub");
-        if (wsub0) {
-          wsub0.textContent = "识别进度缓冲中…（已识别 " + Math.floor(AIV.coverage / 1000) +
-            "s，播放到 " + Math.floor(headMs / 1000) + "s）";
-        }
-      } else if (AIV.state === "warming" || AIV.state === "idle") {
-        /* 预热期宿主探测偶发超时会回报 idle：此时视频正在播就**不要**重新翻开遮罩，
-           否则用户看到的是"遮罩闪回、一直转圈"（AI 预热完不继续的现场观感之一）。 */
-        var vw = vlVid();
-        if (!(AIV.state === "idle" && vw && !vw.paused)) aivShowWarm(true);
-        else {
-          /* 守卫盲区兜底：idle 且视频在播时不翻遮罩，但也不能全静默——
-             在 AI 状态行挂一句纯文字提示（下一拍状态变化时 aivRender 会覆盖回来） */
-          var vt = $("#vlAvText");
-          if (vt) vt.textContent = "AI 未就绪";
-        }
-        var wb = $("#vlAiWarmBar");
-        if (wb) wb.style.width = Math.max(2, Math.min(100, AIV.pct || 0)) + "%";
-      } else if ((AIV.state === "error" || (r.error && !r.running)) && !AIV._failShown) {
-        /* 预热失败：**必须**收起遮罩并恢复播放，否则视频被暂停、遮罩一直转圈，
-           用户只能强关程序。错误信息要留在界面上（toast），不要静默吞掉。 */
-        aivShowWarm(false);
-        var ve = vlVid();
-        if (ve && ve.paused) ve.play().catch(function () {});
-        /* err 为空时用 note 顶上（错误态 note 带"原生流式出错：…"的真实原因），
-           两头都空才落到兜底文案 */
-        var msg = AIV.err || AIV.note || "识别服务启动失败";
-        AIV._failShown = true;
-        aivShowWarm(false);
-        aivRender();
-        toast("AI 识别失败", msg, "err");
-        AIV.on = false;
-      }
-    });
-  }
-
-  function aivStart() {
-    if (!vlMed.path) { toast("AI 识别", "先打开一个视频", "warn"); return; }
-    AIV.on = true; AIV._autoplayed = false; AIV._failShown = false;
-    /* 预热期间暂停视频：识别是流式的，播放位置一旦跑在识别覆盖前面，
-       同步引擎会判定"当前时间超出动作表"而一帧都不发（设备不动的根因）。
-       记下暂停位置，等识别覆盖到这里再自动继续播放。 */
-    var v0 = vlVid();
-    AIV.startAt = v0 ? (v0.currentTime || 0) : 0;
-    if (v0 && !v0.paused) { try { v0.pause(); } catch (e) {} }
-    aivShowWarm(true);
-    aivRender();
-    api("/api/vision/open", "POST", { video: vlMed.path }).then(function (r) {
-      if (!r || !r.ok) {
-        AIV.on = false; aivShowWarm(false); aivRender();
-        toast("AI 识别启动失败", (r && r.error) || "未知错误", "err");
-        return;
-      }
-      toast("AI 识别", "正在预热（转码 + 加载模型，约 30-60 秒）", "info");
-      /* AI 动作要靠前端 20ms tick 才能下发。这里**无条件**接管 SYNC：
-         无脚本视频的 syncStart 失败响应会把 SYNC.on 置 false，连 AI tick 一起关掉。 */
-      SYNC.on = true; SYNC.ai = true;
-    });
-  }
-
-  function aivStop(silent) {
-    AIV.on = false; AIV.liveActions = null; AIV.note = ""; aivShowWarm(false);
-    if (SYNC.ai) { SYNC.on = false; SYNC.ai = false; }
-    aivRender(); drawHeatCurve();
-    /* 返回 Promise：换片要先等旧引擎关掉，再 open 新视频，
-       否则 close 后到会把刚打开的新引擎关掉。 */
-    return api("/api/vision/close", "POST", {}).then(function () {
-      if (!silent) toast("AI 识别", "已停止", "info");
-    }).catch(function () {});
-  }
-  setInterval(aivPoll, 1000);
-
   function openVideo(path, name, list, idx) {
     reportProgress(true);                                // 切换前先保存上一个的进度
-    /* 换片必须先停 AI：旧的流式引擎还绑定着上一部视频，宿主 live 会继续
-       按上一部的动作表下发（现场症状就是切集后设备还在演上一部）。 */
-    var wasAi = AIV.on;
-    var aiClosed = wasAi ? aivStop(true) : Promise.resolve();
     vlMed.path = path || "";
     vlMed.name = name || String(path || "").split(/[\\/]/).pop();
     vlMed.failed = false;
@@ -2061,8 +1214,6 @@
       v.load();
       var pr = v.play();
       if (pr && pr.catch) pr.catch(function () { /* 自动播放被拦或解码失败，等 error 事件 */ });
-      /* 旧引擎完全关闭后再为新视频重新预热 */
-      if (wasAi) aiClosed.then(function () { aivStart(); });
     });
     vlTouch();
     vlSyncVlUi();
@@ -2185,7 +1336,6 @@
       try { v.pause(); } catch (e) {}
       v.removeAttribute("src"); v.load();
       vlMed.path = ""; vlMed.failed = false;
-      if (AIV.on) aivStop();
       vlCurPath = "";
       $("#vlPlayView").style.display = "none";
       $("#vlBrowse").style.display = "";
@@ -2196,19 +1346,9 @@
     if ($("#vlVBack2")) $("#vlVBack2").addEventListener("click", backFn);
     var titleEl = $("#vlVTitle");
     if (titleEl) titleEl.textContent = vlMed.name || "—";
-    /* 字幕 pill：与旧 AI 字幕按钮同语义 */
+    /* 字幕占位：本页暂不支持内嵌字幕轨，保留入口提示 */
     if ($("#vlCcPill")) $("#vlCcPill").addEventListener("click", function () {
-      toast("字幕", "外部字幕请用「AI 字幕」；本页暂不支持内嵌字幕轨", "info");
-    });
-    /* AI 识别 / 字幕 pill 只由上面的 document 委托统一处理：
-       这里再绑一次会让同一次点击执行两遍（先 open 再 close、面板开关两次等于没开）。 */
-    if ($("#vlAiWarmCancel")) $("#vlAiWarmCancel").addEventListener("click", function () {
-      /* 取消 = 放弃 AI 识别（关掉引擎，释放显存）并立刻恢复播放。
-         只隐藏遮罩不关引擎的话，后台仍在转码/推理，用户会看到显存被占、
-         风扇狂转却"什么都没发生"。 */
-      aivStop(true);
-      var vv = vlVid(); if (vv && vv.paused) vv.play().catch(function () {});
-      toast("AI 识别", "已取消预热，继续播放（无 AI 动作）", "info");
+      toast("字幕", "本页暂不支持内嵌字幕轨", "info");
     });
     if ($("#vlMore")) {
       var moreMenu = $("#vlMoreMenu");
@@ -2239,7 +1379,7 @@
         });
       }
     }
-    /* 手动选择 .funscript：原生文件框 → 后端按任意脚本路径加载（热力图 + 设备同步） */
+    /* 手动选择 .funscript：原生文件框 → 后端按任意脚本路径加载（热力图 + 脚本同步） */
     if ($("#vlPickScript")) $("#vlPickScript").addEventListener("click", function () {
       if (!(vlMed.path && !vlMed.failed)) {
         toast("选择脚本", "请先打开一个视频，再选择配套脚本", "err");
@@ -2970,7 +2110,7 @@
     presetCmd("speed", { speed: 100 });
   });
 
-  /* ---- 设置页：设备与同步（M2）---- */
+  /* ---- 设置页：设备设置（M2）---- */
   var SET_DEV = { preset_speed: 100, a10_mode: null, oc_mode: false,
                   slow: { idle_detect_seconds: 5 } };
   function renderSetDev() {
@@ -3008,12 +2148,6 @@
     if (_posEl) { if (on) _posEl.removeAttribute("data-disabled"); else _posEl.setAttribute("data-disabled", "1"); }
     var _moveEl = $("#setManualMove");
     if (_moveEl) _moveEl.disabled = !on;
-    if ($("#setSyncState")) {
-      $("#setSyncState").textContent = sy.active ? ("脚本同步中 · " + (sy.script || "")) : "脚本同步待命";
-      $("#setSyncSub").textContent = sy.active
-        ? ("已发 " + (sy.sent || 0) + " 帧 · 空闲跳过 " + (sy.skipped || 0) + " · 延迟 " + Math.round(sy.delay_ms || 0) + "ms")
-        : (on ? "播放带脚本的视频会自动开始" : "未连接设备");
-    }
     /* 延迟数值：手机端显示秒（"%.2fs"），不是毫秒 */
     if ($("#setDelayVal")) $("#setDelayVal").textContent = ((Number(sy.delay_ms) || 0) / 1000).toFixed(2) + "s";
   }
@@ -3044,7 +2178,6 @@
       if ($("#setIdleThreshold")) $("#setIdleThreshold").value = d.idle_threshold || 60;
       if ($("#setSlowIdle")) $("#setSlowIdle").value = SET_DEV.slow.idle_detect_seconds;
       if ($("#setOcMode")) $("#setOcMode").checked = !!d.oc_mode;
-      if ($("#setScriptFolder") && r && r.settings) $("#setScriptFolder").value = r.settings.script_folder || "";
     });
   }
   function bindSetDev() {
@@ -3052,9 +2185,6 @@
     $("#setDevConnect").addEventListener("click", function () { $("#devBtn").click(); });
     $("#setDevRefresh").addEventListener("click", function () {
       api("/api/device/refresh", "POST", {}).then(function () { pollDev(); toast("已请求刷新", "设备信息稍后更新", "ok"); });
-    });
-    $("#setGotoSync") && $("#setGotoSync").addEventListener("click", function () {
-      var b = document.querySelector('button[data-page="sync"]'); if (b) b.click();
     });
     $("#setSlowIdle").addEventListener("change", function () { saveDev({ slow: { idle_detect_seconds: Number(this.value) } }); });
     $("#setSkipIdle").addEventListener("change", function () { saveDev({ skip_idle: this.checked }); });
@@ -3091,30 +2221,6 @@
       if (on && !window.confirm("确认开启狂暴模式？\n扭矩约提升 30%，动力更强；\n若行程、限速设置不当，受伤风险将明显增加。")) { self.checked = false; return; }
       saveDev({ oc_mode: on });
     });
-    $("#setScriptFolderPick") && $("#setScriptFolderPick").addEventListener("click", function () {
-      var cur = $("#setScriptFolder").value || "";
-      if (window.pywebview && window.pywebview.api && window.pywebview.api.pick_folder) {
-        window.pywebview.api.pick_folder(cur, false).then(function (r) {
-          var p = (r && (r.path || r.folder)) || (typeof r === "string" ? r : "");
-          if (p) {
-            $("#setScriptFolder").value = p;
-            api("/api/settings", "POST", { script_folder: p }).then(function (r) {
-              if (!r || r.ok === false) toast("保存失败", (r && r.error) || "", "err");
-            });
-          }
-          /* 对齐其余 pick 的口径：服务端报错要提示（用户主动取消不打扰） */
-          else if (r && r.error) toast("选择目录失败", r.error, "err");
-        }).catch(function (e) { toast("选择目录失败", String(e), "err"); });
-      }
-    });
-    $("#setScriptFolder") && $("#setScriptFolder").addEventListener("change", function () {
-      api("/api/settings", "POST", { script_folder: this.value }).then(function (r) {
-        // 设置文件损坏时服务端拒绝全部写盘（guard_read_error 回 400）：
-        // 无条件报"已保存"会让用户以为存上了
-        if (r && r.ok) toast("已保存", "", "ok");
-        else toast("保存失败", (r && r.error) || "", "err");
-      });
-    });
   }
   bindSetDev();   /* 曾经只 load 不 bind：设置页全部监听器（高级开关/空闲秒数/手动移动/
                      延迟按钮…）一个都没绑上——"点了没有任何反应"的根因（2026-10-01 起断链） */
@@ -3129,17 +2235,12 @@
     /* 双保险：api() 已有 15s 超时，但若上一视频恰留下一拍僵尸在途请求，inflight
        闸门仍会压住新视频的开头几拍——换视频即视为旧拍作废，直接放闸。 */
     SYNC.inflight = false;
-    /* AI 模式由 vision/open 启动 live 引擎，不需要脚本同步；
-       这里再发 /api/sync/start，无脚本视频的失败响应会把 SYNC.on 置 false。 */
-    if (AIV.on) { SYNC.on = true; SYNC.ai = true; return; }
     if (!DEV.connected || !path || SYNC.starting) return;
     SYNC.starting = true;
     var gen = ++syncStartGen;       // 代际丢弃：连开两个视频，慢的旧 start 响应不得回退状态
     api("/api/sync/start", "POST", { path: path }).then(function (r) {
       SYNC.starting = false;
       if (gen !== syncStartGen) return;
-      /* 在途响应晚到：这期间用户开了 AI，按 AI 模式处理，别覆盖 SYNC.on */
-      if (AIV.on) { SYNC.on = true; SYNC.ai = true; return; }
       /* deferred：爆发在跑，宿主让脚本让路（手机端 externalControl 同款）——
          不算"同步已开"，看护会在爆发结束后自动补起 */
       if (r && r.ok) { SYNC.on = !r.deferred; SYNC.path = r.script || path; }
@@ -3153,10 +2254,9 @@
   }
   /* 一拍 = 一次 /api/sync/tick。真正限制节拍的是**宿主回包**，不是定时器：
      定时器每 20ms 调用，节流按"上一次**回包返回**的时刻"算，所以有效周期 =
-     20ms 与宿主往返（含 /api/vision/actions 的 3s 上限）之和。
+     20ms 与宿主往返之和。
      旧写法在**发出**时就推进 SYNC.last，往返超过 20ms 时后续每一拍都被拦下，
-     等于串行；预热期引擎被占、宿主 /state 探测慢时，实际下发被拖到 ~1.5s 一拍
-     （25 倍丢拍）——AI 模式下设备"几乎不动"的现场症状之一。 */
+     等于串行；宿主 /state 探测慢时，实际下发会被拖到 ~1.5s 一拍。 */
   function syncTick(t, rate) {
     if (!SYNC.on) return;
     var v = vlVid();
@@ -3433,24 +2533,10 @@
     setMotion(document.documentElement.getAttribute("data-motion") || "full", false);
     initPointerLight();
     poll(false);
-    loadSubtitleConfig();
-    loadModels();
-    // 2.5s 后补拉一次字幕配置（防首次请求早于服务就绪），但用户已经开始改
-    // 配置输入框时不要覆盖他的输入
-    setTimeout(function () { if (!S.subCfgDirty) loadSubtitleConfig(); }, 2500);
-    // 配置输入一旦被用户动过就标记：之后的自动回填一律让路
-    ["mtBackend", "mtModel", "mtBase", "mtLocalModel", "mtLocalModelEn", "mtCloudBase", "mtCloudModel", "mtCloudKey", "subIdleRelease"
-    ].forEach(function (id) {
-      var el = document.getElementById(id);
-      if (el) el.addEventListener("input", function () {
-        S.subCfgDirty = true;
-        if (id === "mtLocalModelEn") S.mtLocalEnTouched = true;   // 用户亲手选过英语模型
-      });
-    });
-    // 字体是异步落地的，加载完行高会变，指示块与分段滑块要重新对齐
+    // 字体是异步落地的，加载完行高会变，导航指示块要重新对齐
     if (document.fonts && document.fonts.ready) {
       document.fonts.ready.then(function () {
-        moveIndicator(activeNavBtn()); placeAllSegs();
+        moveIndicator(activeNavBtn());
       });
     }
   }
