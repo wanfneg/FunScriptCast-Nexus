@@ -8,7 +8,7 @@
 - **已剥离**：AI 字幕（ASR / 翻译 / Live Captions）、视频 AI 识别（视觉 ONNX 链路）、adb 设备文件同步，及其模型、运行时、界面与文档。对应 Rust crate `nexus-subtitle`、`nexus-vision` 已删除；`nexus-host` 的 `lan`、`models`、`vision_service`、`subtitle_service`、`subtitle_http`、`sync` 模块已删除。
 - **保留**：DLNA 媒体服务（含外挂 `.srt` / `.ass` / `.vtt` 字幕）、媒体库与内置 WebView 播放器、BLE 设备直连（ServeU / VorzePiston）、脚本播放同步、24 预设 / 爆发 / 随机 / 待机缓动 / 急停、设置 / 托盘 / 自启 / 更新。
 - **旧 Python 实现仅作历史对照与兼容**：`host_server.py`、`app/`、`vendor/` 与精简后的旧打包链仍在仓库里，但不属于当前主产品；新功能只改 Rust 版。
-- 版本号以仓库根 `version.json` 为准（当前 `versionName` 1.1.23、`versionCode` 124、`channel` dev）；Cargo workspace 的 `0.1.0` 是内部包版本，不用于界面/安装包。
+- 版本号以仓库根 `version.json` 为准（当前 `versionName` 1.1.24、`versionCode` 125、`channel` dev）；Cargo workspace 的 `0.1.0` 是内部包版本，不用于界面/安装包。
 
 ## 2. Workspace 一览
 
